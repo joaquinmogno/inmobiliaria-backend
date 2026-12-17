@@ -18,6 +18,10 @@ import { assertCashPeriodOpen, closeCashPeriod, monthStart, prepareCashCorrectio
 import { getCashLedgerReport, getMonthlyReportPeriod } from '../services/financial-reporting.service';
 import { cleanupFailedUpload, commitUploadedFile, removeUploadedFile, upload, validateUploadedFilesContent } from '../middlewares/upload.middleware';
 
+import { AppError } from '../errors/app-error';
+import { cashMovementSelection, cashCorrectionIds, groupCashCorrections } from '../services/cash-movements.service';
+import { buildCashExcel, buildCashPdf, cashReportFilterLabel, cashReportInclude } from '../services/cash-movements-report.service';
+
 const router = Router();
 router.use('/:id/recibos', authenticateToken, createMovementReceiptRouter('CAJA', { view: 'caja_chica.ver', issue: ['caja_chica.crear'] }));
 
@@ -66,77 +70,12 @@ const anulacionSchema = z.object({
 // Obtener movimientos de caja con filtros y paginación
 router.get('/', authenticateToken, requirePermission('caja_chica.ver'), withPagination(50), async (req, res) => {
     const { inmobiliariaId } = (req as AuthRequest).user!;
-    const { tipo, cuenta, cuentaBancariaId, search, mes, anio, estado, tarjetaId } = req.query;
+    const { cuenta, tarjetaId } = req.query;
 
     const { page: pageNum, limit: limitNum, skip } = res.locals.pagination;
 
     try {
-        if (estado !== undefined && estado !== 'REVERSIONES') {
-            return res.status(400).json({ message: 'Estado de movimiento inválido.', code: 'INVALID_CASH_MOVEMENT_STATUS_FILTER' });
-        }
-
-        const isReversalsFilter = estado === 'REVERSIONES';
-        const whereClause: Prisma.MovimientoCajaWhereInput = { inmobiliariaId };
-        const conditions: Prisma.MovimientoCajaWhereInput[] = [];
-
-        if (tipo) whereClause.tipo = tipo as TipoMovimiento;
-        if (cuenta === 'CAJA' || cuenta === 'BANCO' || cuenta === 'TARJETA') whereClause.cuenta = cuenta as CuentaCaja;
-        if (tarjetaId !== undefined) {
-            const cardId = Number(tarjetaId);
-            if (!Number.isSafeInteger(cardId) || cardId <= 0) return res.status(400).json({ message: 'Tarjeta inválida.' });
-            whereClause.tarjetaId = cardId;
-        }
-        if (cuentaBancariaId !== undefined) {
-            const accountId = Number(cuentaBancariaId);
-            if (!Number.isInteger(accountId) || accountId <= 0) {
-                return res.status(400).json({ message: 'Cuenta bancaria inválida.', code: 'INVALID_BANK_ACCOUNT_FILTER' });
-            }
-            whereClause.cuenta = CuentaCaja.BANCO;
-            whereClause.cuentaBancariaId = accountId;
-        }
-        
-        if (search) {
-            conditions.push({ OR: [
-                { concepto: { contains: String(search), mode: 'insensitive' } },
-                { observaciones: { contains: String(search), mode: 'insensitive' } },
-                { tarjetaDescripcion: { contains: String(search), mode: 'insensitive' } }
-            ] });
-        }
-
-        if (isReversalsFilter) {
-            // Incluye tanto el asiento inverso como el movimiento original. Algunos
-            // movimientos de períodos cerrados no tienen anuladoEn, pero siempre
-            // conservan el vínculo con su reversión.
-            conditions.push({ OR: [
-                { reversionDeId: { not: null } },
-                { reversion: { isNot: null } },
-                { anuladoEn: { not: null } }
-            ] });
-        }
-
-        if (mes && anio) {
-            const m = parseInt(String(mes));
-            const a = parseInt(String(anio));
-            const start = parseDateOnly(`${a}-${String(m).padStart(2, '0')}-01`);
-            const nextMonth = m === 12 ? `${a + 1}-01-01` : `${a}-${String(m + 1).padStart(2, '0')}-01`;
-            const end = parseDateOnly(nextMonth);
-            const periodCondition = { fecha: { gte: start, lt: end } };
-            if (isReversalsFilter) {
-                // Si uno de los dos asientos está en el período elegido, se trae el
-                // par completo para que la corrección se pueda revisar en contexto.
-                conditions.push({ OR: [
-                    periodCondition,
-                    { reversion: { is: periodCondition } },
-                    { reversionDe: { is: periodCondition } }
-                ] });
-            } else {
-                whereClause.fecha = periodCondition.fecha;
-            }
-        }
-
-        if (conditions.length) {
-            whereClause.AND = conditions;
-        }
+        const { where: whereClause, isReversalsFilter } = cashMovementSelection(inmobiliariaId, req.query);
 
         const user = (req as AuthRequest).user!;
         const visibleScopes = (await Promise.all((['TEODORO', 'DANIEL'] as const).map(async ambito =>
@@ -167,40 +106,17 @@ router.get('/', authenticateToken, requirePermission('caja_chica.ver'), withPagi
                 include: includeRelations
             });
 
-            const relatedIds = new Set<number>();
-            matchingMovements.forEach(movimiento => {
-                relatedIds.add(movimiento.id);
-                if (movimiento.reversionDeId) relatedIds.add(movimiento.reversionDeId);
-                if (movimiento.reversion) relatedIds.add(movimiento.reversion.id);
-            });
-
-            const pairMovements = relatedIds.size
+            const relatedIds = cashCorrectionIds(matchingMovements);
+            const pairMovements = relatedIds.length
                 ? await prisma.movimientoCaja.findMany({
-                    where: { inmobiliariaId, id: { in: [...relatedIds] } },
+                    where: { inmobiliariaId, id: { in: relatedIds } },
                     include: includeRelations
                 })
                 : [];
-            const groups = new Map<number, typeof pairMovements>();
-            pairMovements.forEach(movimiento => {
-                const groupId = movimiento.reversionDeId || movimiento.id;
-                const group = groups.get(groupId) || [];
-                group.push(movimiento);
-                groups.set(groupId, group);
-            });
-
-            const orderedGroups = [...groups.values()].sort((left, right) => {
-                const latestLeft = Math.max(...left.map(movimiento => movimiento.fecha.getTime()));
-                const latestRight = Math.max(...right.map(movimiento => movimiento.fecha.getTime()));
-                return latestRight - latestLeft || Math.max(...right.map(movimiento => movimiento.id)) - Math.max(...left.map(movimiento => movimiento.id));
-            });
+            const orderedGroups = groupCashCorrections(pairMovements);
             const movimientos = orderedGroups
                 .slice(skip, skip + limitNum)
-                .flatMap(group => group.sort((left, right) => {
-                    if (Boolean(left.reversionDeId) !== Boolean(right.reversionDeId)) {
-                        return left.reversionDeId ? -1 : 1;
-                    }
-                    return right.id - left.id;
-                }));
+                .flat();
             const total = orderedGroups.length;
 
             return res.json({ data: movimientos, gastosTarjetaFiltrados, meta: { total, page: pageNum, limit: limitNum, totalPages: Math.ceil(total / limitNum) } });
@@ -219,10 +135,41 @@ router.get('/', authenticateToken, requirePermission('caja_chica.ver'), withPagi
 
         res.json({ data: movimientos, gastosTarjetaFiltrados, meta: { total, page: pageNum, limit: limitNum, totalPages: Math.ceil(total / limitNum) } });
     } catch (error) {
+        if (error instanceof AppError) return res.status(error.statusCode).json({ message: error.message, code: error.code });
         console.error('Error fetching caja chica:', error);
         res.status(500).json({ message: 'Error al obtener la caja chica' });
     }
 });
+
+for (const format of ['excel', 'pdf'] as const) {
+    router.get(`/reportes/${format}`, authenticateToken, requirePermission('caja_chica.ver'), async (req, res) => {
+        const { inmobiliariaId, id: usuarioId } = (req as AuthRequest).user!;
+        const { where, period, isReversalsFilter } = cashMovementSelection(inmobiliariaId, req.query, true);
+        const reportLimit = 20000;
+        const ensureReportSize = (size: number) => {
+            if (size > reportLimit) throw new AppError('La selección supera los 20.000 movimientos. Acotá los filtros para generar el reporte.', { statusCode: 422, code: 'CASH_REPORT_TOO_LARGE' });
+        };
+        const rows = await prisma.$transaction(async tx => {
+            const matching = await tx.movimientoCaja.findMany({ where, include: cashReportInclude, orderBy: [{ fecha: 'desc' }, { id: 'desc' }], take: reportLimit + 1 });
+            ensureReportSize(matching.length);
+            if (!isReversalsFilter || !matching.length) return matching;
+            const pairs = await tx.movimientoCaja.findMany({
+                where: { inmobiliariaId, id: { in: cashCorrectionIds(matching) } }, include: cashReportInclude, take: reportLimit + 1
+            });
+            ensureReportSize(pairs.length);
+            return groupCashCorrections(pairs).flat();
+        }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+        const agency = await prisma.inmobiliaria.findUniqueOrThrow({ where: { id: inmobiliariaId }, select: { nombre: true } });
+        const report = { rows, period: period!, agency: agency.nombre, filterLabel: cashReportFilterLabel(req.query, period!) };
+        const buffer = format === 'excel' ? await buildCashExcel(report) : await buildCashPdf(report);
+        await auditService.log({ usuarioId, inmobiliariaId, accion: 'EXPORTAR_GESTION_FINANCIERA', entidad: 'CajaChica',
+            detalle: JSON.stringify({ formato: format, filtros: req.query, registros: rows.length }) });
+        res.setHeader('Content-Type', format === 'excel' ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' : 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="gestion-financiera-${period!.etiqueta}.${format === 'excel' ? 'xlsx' : 'pdf'}"`);
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.send(buffer);
+    });
+}
 
 router.get('/resumen', authenticateToken, requirePermission('caja_chica.ver'), async (req, res) => {
     const { inmobiliariaId } = (req as AuthRequest).user!;
@@ -293,6 +240,7 @@ router.get('/resumen', authenticateToken, requirePermission('caja_chica.ver'), a
       });
       res.json(summary);
     } catch (error) {
+        if (error instanceof AppError) return res.status(error.statusCode).json({ message: error.message, code: error.code });
         console.error('Error fetching caja chica:', error);
         res.status(500).json({ message: 'Error al obtener la caja chica' });
     }
