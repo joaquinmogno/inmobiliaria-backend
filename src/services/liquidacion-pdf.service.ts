@@ -1,6 +1,26 @@
 import type PDFKit from 'pdfkit';
 import { Decimal } from '@prisma/client/runtime/library';
 import { formatCurrency } from '../utils/currency';
+import type { LiquidationVoucherSnapshot } from './liquidation-voucher.service';
+
+export function drawRentAccountPdf(doc: PDFKit.PDFDocument, initialY: number, pageWidth: number, account: LiquidationVoucherSnapshot['cuentaAlquiler']) {
+    if (!account) return initialY;
+    let y = ensurePdfSpace(doc, initialY + 12, 75);
+    doc.font('Helvetica-Bold').fontSize(10).fillColor('#1E293B').text('CUENTA DE ALQUILER · OTROS CONCEPTOS SEPARADOS', 50, y, { width: pageWidth });
+    y += 20;
+    if (account.revisar) {
+        doc.font('Helvetica').fontSize(9).text('Hay importes pendientes de discriminar. Consultar las imputaciones de alquiler.', 50, y, { width: pageWidth });
+        return y + 28;
+    }
+    const lines = account.periodos.filter(p => (p.saldo || 0) > 0);
+    for (const period of lines) {
+        y = ensurePdfSpace(doc, y, 25);
+        doc.font('Helvetica').fontSize(9).fillColor('#334155').text(`${formatPeriodPdf(period.periodo)} · vencimiento ${formatDatePdf(period.vencimiento)}`, 58, y, { width: pageWidth - 150 });
+        doc.text(formatCurrencyPdf(period.saldo || 0, account.moneda), pageWidth - 75, y, { width: 115, align: 'right' });
+        y += 23;
+    }
+    return drawCurrencyTotalsPdf(doc, y, pageWidth, 'TOTAL ALQUILER PENDIENTE', [{ moneda: account.moneda, monto: account.totalPendiente || 0 }], { background: '#E2E8F0', color: '#0F172A', prominent: true });
+}
 
 type DebtSummaryPdf = {
     totalDeuda: number;

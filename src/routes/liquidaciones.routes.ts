@@ -43,6 +43,7 @@ import {
 } from '../services/liquidacion-financial.service';
 import { getMonthlyLiquidationPreparation } from '../services/liquidation-preparation.service';
 import {
+    drawRentAccountPdf,
     drawCurrencyTotalsPdf,
     groupPdfAmountsByCurrency,
     drawDebtSummaryPdf,
@@ -2007,6 +2008,8 @@ router.get('/:id/pdf', requirePermission('liquidaciones.ver'), async (req, res) 
                 groupPdfAmountsByCurrency([...pendingAmounts, ...previousAmounts], liquidacion.moneda),
                 { background: '#7F1D1D', color: 'white', prominent: true });
         }
+
+        y = drawRentAccountPdf(doc, y, pageWidth, snapshot?.cuentaAlquiler);
 
         // Footer
         doc.fillColor(GRAY).fontSize(8).font('Helvetica')

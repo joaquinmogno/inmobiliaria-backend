@@ -2,6 +2,7 @@ import { Prisma } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
 import { getTenantSettlement } from './tenant-credit.service';
 import { getLiquidationCurrencySummaries } from './liquidation-currency.service';
+import { getRentAccount } from './rent-account.service';
 
 type Totals = {
     totalIngresos: number;
@@ -14,9 +15,10 @@ type Totals = {
 
 export type LiquidationVoucherSnapshot = {
     schemaVersion: 1;
+    cuentaAlquiler?: Awaited<ReturnType<typeof getRentAccount>>;
     version: number;
     emitidoEn: string;
-    evento?: 'CONFIRMACION' | 'AJUSTE' | 'COBRO_INQUILINO' | 'ANULACION_COBRO' | 'PAGO_PROPIETARIO' | 'ANULACION_PAGO_PROPIETARIO' | 'NOTA_LIQUIDACION' | 'ALQUILER_ANTICIPADO' | 'ANULACION_ANTICIPO' | 'COBRO_PROPIETARIO' | 'ANULACION_COBRO_PROPIETARIO';
+    evento?: 'CONFIRMACION' | 'AJUSTE' | 'COBRO_INQUILINO' | 'ANULACION_COBRO' | 'PAGO_PROPIETARIO' | 'ANULACION_PAGO_PROPIETARIO' | 'NOTA_LIQUIDACION' | 'ALQUILER_ANTICIPADO' | 'ANULACION_ANTICIPO' | 'COBRO_PROPIETARIO' | 'ANULACION_COBRO_PROPIETARIO' | 'IMPUTACION_ALQUILER';
     totalesOriginales: Totals;
     anticipoAlquiler?: { id: number; fechaPago: string; periodoDesde: string; periodoHasta: string; propietarioNombre: string; observaciones: string } | null;
     cobrosPropietario?: Array<{ id: number; monto: number; moneda: string; fechaPago: string; metodoPago: string; comprobante: string | null; observaciones: string | null }>;
@@ -212,7 +214,8 @@ export const createLiquidationVoucherSnapshot = async ({
                 contratoId: liquidacion.contratoId,
                 inmobiliariaId,
                 id: { not: liquidacionId },
-                estado: { not: 'BORRADOR' }
+                estado: 'CONFIRMADA',
+                periodo: { lt: liquidacion.periodo }
             },
             include: { pagos: { where: { anuladoEn: null } }, aplicacionesCredito: true },
             orderBy: { periodo: 'asc' }
@@ -238,6 +241,7 @@ export const createLiquidationVoucherSnapshot = async ({
     const version = (anterior?.version || 0) + 1;
     const snapshot: LiquidationVoucherSnapshot = {
         schemaVersion: 1,
+        cuentaAlquiler: await getRentAccount(tx, inmobiliariaId, liquidacionId),
         version,
         emitidoEn: new Date().toISOString(),
         evento,

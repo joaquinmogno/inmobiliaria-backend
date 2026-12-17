@@ -694,6 +694,7 @@ model DecisionLiquidacionMensual {
 
 model Movimiento {
   id                 Int            @id @default(autoincrement())
+  montoAlquiler      Decimal?       @db.Decimal(10, 2)
   tipo               TipoMovimiento
   concepto           String
   monto              Decimal        @db.Decimal(10, 2)
@@ -710,6 +711,7 @@ model Movimiento {
 
 model Pago {
   id                 Int                   @id @default(autoincrement())
+  montoAlquiler      Decimal?              @db.Decimal(10, 2)
   monto              Decimal               @db.Decimal(10, 2)
   moneda             Moneda                @default(ARS)
   fechaPago          DateTime              @db.Date
@@ -1103,6 +1105,7 @@ model EventoCierreCaja {
 // documentos inmutables, con sus impactos explícitos sobre cada parte.
 model AjusteLiquidacion {
   id                 Int                   @id @default(autoincrement())
+  montoAlquiler      Decimal?              @db.Decimal(10, 2)
   liquidacionId      Int
   tipo               TipoAjusteLiquidacion
   concepto           String                @db.VarChar(255)
@@ -1174,6 +1177,7 @@ model CreditoInquilino {
 
 model AplicacionCreditoInquilino {
   id                 Int              @id @default(autoincrement())
+  montoAlquiler      Decimal?         @db.Decimal(10, 2)
   creditoInquilinoId Int
   liquidacionId      Int
   monto              Decimal          @db.Decimal(10, 2)

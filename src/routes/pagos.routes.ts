@@ -1,4 +1,6 @@
 import { financialOperation, financialError } from '../services/financial-operation.service';
+import rentAccountRouter from './rent-account.routes';
+import { getRentAccount } from '../services/rent-account.service';
 import { Router } from 'express';
 import { invalidatePerformanceCache } from '../services/performance-cache.service';
 import { prisma } from '../prisma';
@@ -6,7 +8,7 @@ import { authenticateToken, AuthRequest, requireRecentAuthentication } from '../
 import { MetodoPago, EstadoLiquidacion, Prisma } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
 import { auditService } from '../services/audit.service';
-import { validateBody, positiveMoney, optionalDateOnlyString, optionalText, paymentMethodSchema, requiredText } from '../middlewares/validation.middleware';
+import { validateBody, positiveMoney, nonNegativeMoney, optionalDateOnlyString, optionalText, paymentMethodSchema, requiredText } from '../middlewares/validation.middleware';
 import { requirePermission } from '../middlewares/permissions.middleware';
 import { getContractDebtSummary } from '../services/debt.service';
 import { formatCurrency } from '../utils/currency';
@@ -22,11 +24,13 @@ import { createLiquidationVoucherSnapshot } from '../services/liquidation-vouche
 import { getLiquidationCurrencySummaries, getTenantCollectionStateByCurrency, liquidationCurrencyRelations } from '../services/liquidation-currency.service';
 
 const router = Router();
+router.use(rentAccountRouter);
 
 const pagoSchema = z.object({
     contratoId: z.coerce.number().int().positive('Contrato inválido'),
     liquidacionId: z.coerce.number().int().positive('Liquidación inválida').optional(),
     monto: positiveMoney('El monto'),
+    montoAlquiler: nonNegativeMoney('La parte de alquiler').optional(),
     fechaPago: optionalDateOnlyString('La fecha de pago'),
     metodoPago: paymentMethodSchema.optional().default('EFECTIVO'),
     cuentaBancariaId: z.coerce.number().int().positive().optional(),
@@ -34,14 +38,21 @@ const pagoSchema = z.object({
     observaciones: optionalText(1000),
     comprobante: optionalText(120),
     cuotasImputadas: z.array(z.object({ cuotaId: z.coerce.number().int().positive(), monto: positiveMoney('El importe de la cuota') })).optional(),
+    aplicacion: z.literal('ALQUILER_ACUMULADO').optional(),
+    hastaLiquidacionId: z.number().int().positive().optional(),
+    huellaCuenta: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     expectedLiquidationVersion: z.coerce.number().int().positive().optional()
 }).superRefine((value, ctx) => {
+    if (value.montoAlquiler !== undefined && (!value.liquidacionId || value.montoAlquiler + (value.cuotasImputadas || []).reduce((s, c) => s + c.monto, 0) > value.monto + 0.001)) ctx.addIssue({ code: 'custom', path: ['montoAlquiler'], message: 'La parte de alquiler y las cuotas no pueden superar el cobro de esta liquidación.' });
+    if (value.aplicacion && (!value.hastaLiquidacionId || !value.huellaCuenta || value.liquidacionId || value.cuotasImputadas?.length)) ctx.addIssue({ code: 'custom', path: ['aplicacion'], message: 'Actualizá la cuenta de alquiler antes de registrar el abono.' });
+    if (!value.aplicacion && (value.hastaLiquidacionId || value.huellaCuenta)) ctx.addIssue({ code: 'custom', path: ['aplicacion'], message: 'Indicá el destino del abono.' });
     if (value.cuotasImputadas?.length && !value.liquidacionId) ctx.addIssue({ code: 'custom', path: ['liquidacionId'], message: 'La imputación de cuotas requiere una liquidación específica' });
     if (value.cuotasImputadas && new Set(value.cuotasImputadas.map(item => item.cuotaId)).size !== value.cuotasImputadas.length) ctx.addIssue({ code: 'custom', path: ['cuotasImputadas'], message: 'No repitas la misma cuota' });
     if (value.cuotasImputadas && value.cuotasImputadas.reduce((sum, item) => sum.plus(item.monto), new Decimal(0)).greaterThan(value.monto)) ctx.addIssue({ code: 'custom', path: ['cuotasImputadas'], message: 'La suma imputada a cuotas supera el cobro' });
 });
 
 const anulacionSchema = z.object({
+    liquidacionConsultaId: z.number().int().positive().optional(),
     motivo: requiredText('El motivo de anulación', 1000).min(5, 'El motivo debe tener al menos 5 caracteres')
 });
 
@@ -204,8 +215,8 @@ router.get('/', authenticateToken, requirePermission('pagos.ver'), withPaginatio
  * Desde el detalle se aplica a una liquidación explícita. Sin liquidacionId se
  * conserva el flujo global que distribuye sobre las deudas más antiguas.
  */
-router.post('/', authenticateToken, requirePermission('pagos.crear'), validateBody(pagoSchema), async (req, res) => {
-    const { contratoId, liquidacionId, monto, fechaPago, metodoPago, moneda, cuentaBancariaId, comprobante, observaciones, cuotasImputadas, expectedLiquidationVersion } = req.body;
+router.post('/', authenticateToken, requirePermission('pagos.crear'), validateBody(pagoSchema, 'PAYMENT_INVALID'), async (req, res) => {
+    const { contratoId, liquidacionId, monto, montoAlquiler, fechaPago, metodoPago, moneda, cuentaBancariaId, comprobante, observaciones, cuotasImputadas, expectedLiquidationVersion, aplicacion, hastaLiquidacionId, huellaCuenta } = req.body;
     const { inmobiliariaId, id: usuarioId } = (req as AuthRequest).user!;
 
     try {
@@ -228,6 +239,15 @@ router.post('/', authenticateToken, requirePermission('pagos.crear'), validateBo
             // Lock parent rows before dependent payments/cash, always in ID order.
             await tx.$queryRaw`SELECT id FROM "Liquidacion" WHERE "contratoId" = ${Number(contratoId)} AND "inmobiliariaId" = ${inmobiliariaId} ORDER BY id FOR UPDATE`;
             const paymentCurrency = moneda || contrato.moneda;
+            const rentAccount = aplicacion ? await getRentAccount(tx, inmobiliariaId, hastaLiquidacionId) : null;
+            if (montoAlquiler !== undefined) {
+                if (paymentCurrency !== contrato.moneda && montoAlquiler > 0) throw Object.assign(new Error('El alquiler sólo se cobra en la moneda del contrato.'), { statusCode: 409, code: 'RENT_CURRENCY_MISMATCH' });
+                const current = (await getRentAccount(tx, inmobiliariaId, Number(liquidacionId))).periodos.find(p => p.id === Number(liquidacionId));
+                if (!current || (current.saldo != null && montoAlquiler > current.saldo)) throw Object.assign(new Error('La parte de alquiler supera el saldo de este mes.'), { statusCode: 409, code: 'RENT_ALLOCATION_EXCEEDS_BALANCE' });
+            }
+            if (rentAccount && (rentAccount.estado === 'ANULADA' || rentAccount.contratoId !== Number(contratoId) || rentAccount.moneda !== paymentCurrency || rentAccount.huella !== huellaCuenta || rentAccount.revisar)) {
+                throw Object.assign(new Error('La cuenta de alquiler cambió o necesita revisar sus imputaciones. Actualizá la pantalla antes de cobrar.'), { statusCode: 409, code: 'RENT_ACCOUNT_CHANGED' });
+            }
             if (!liquidacionId && paymentCurrency !== contrato.moneda) {
                 assertSameCurrency(
                     paymentCurrency,
@@ -247,6 +267,7 @@ router.post('/', authenticateToken, requirePermission('pagos.crear'), validateBo
                     // cobrar al inquilino: sólo los documentos confirmados
                     // con saldo real se consideran aquí.
                     estado: EstadoLiquidacion.CONFIRMADA,
+                    ...(rentAccount ? { periodo: { lte: parseDateOnly(rentAccount.periodo) } } : {}),
                     ...(liquidacionId ? { id: Number(liquidacionId) } : {})
                 },
                 include: {
@@ -275,7 +296,7 @@ router.post('/', authenticateToken, requirePermission('pagos.crear'), validateBo
                         code: 'PAYMENT_CURRENCY_NOT_IN_LIQUIDATION'
                     });
                 }
-                const deuda = new Decimal(currencySummary?.saldoInquilino || 0);
+                const deuda = new Decimal(rentAccount ? rentAccount.periodos.find(p => p.id === liq.id)?.saldo || 0 : currencySummary?.saldoInquilino || 0);
                 return { ...liq, deuda };
             }).filter(l => l.deuda.greaterThan(0));
 
@@ -314,6 +335,8 @@ router.post('/', authenticateToken, requirePermission('pagos.crear'), validateBo
                 const nuevoPago = await tx.pago.create({
                     data: {
                         monto: montoAAplicar,
+                        ...(rentAccount ? { montoAlquiler: montoAAplicar } : {}),
+                        ...(!rentAccount && montoAlquiler !== undefined ? { montoAlquiler } : {}),
                     moneda: paymentCurrency,
                         fechaPago: paymentDate,
                         metodoPago: metodoPago || MetodoPago.EFECTIVO,
@@ -387,18 +410,24 @@ router.post('/', authenticateToken, requirePermission('pagos.crear'), validateBo
                     });
                 }
                 await syncInstallmentsForLiquidationSettlement({ tx, liquidacionId: liq.id, usuarioId });
-                await createLiquidationVoucherSnapshot({ tx, liquidacionId: liq.id, inmobiliariaId, usuarioId, evento: 'COBRO_INQUILINO' });
+                if (!rentAccount) await createLiquidationVoucherSnapshot({ tx, liquidacionId: liq.id, inmobiliariaId, usuarioId, evento: 'COBRO_INQUILINO' });
             }
 
             // Si sobró dinero, el sistema no lo permite según la regla "No pagos sin liquidación"
             // pero podríamos considerar dejarlo como saldo a favor en una tabla de caja (futuro).
             // Por ahora, devolvemos lo procesado.
 
+            if (rentAccount) {
+                const targets = new Set(pagosCreados.map(p => p.liquidacionId));
+                if (!rentAccount.borrador) targets.add(rentAccount.liquidacionId);
+                for (const target of targets) await createLiquidationVoucherSnapshot({ tx, liquidacionId: target, inmobiliariaId, usuarioId, evento: 'COBRO_INQUILINO' });
+            }
             return {
                 pagos: pagosCreados,
                 montoSobrante: montoRestante,
                 moneda: paymentCurrency,
-                modoAplicacion: liquidacionId ? 'LIQUIDACION_ESPECIFICA' : 'DEUDA_MAS_ANTIGUA'
+                modoAplicacion: liquidacionId ? 'LIQUIDACION_ESPECIFICA' : 'DEUDA_MAS_ANTIGUA',
+                ...(rentAccount ? { aplicacion: 'ALQUILER_ACUMULADO', distribucion: pagosCreados.map(p => ({ pagoId: p.id, liquidacionId: p.liquidacionId, periodo: rentAccount.periodos.find(row => row.id === p.liquidacionId)!.periodo, monto: Number(p.monto) })) } : {})
             };
         })();
 
@@ -603,6 +632,11 @@ router.post('/:id/anular', authenticateToken, requirePermission('pagos.eliminar'
             });
             await syncInstallmentsForLiquidationSettlement({ tx, liquidacionId: pago.liquidacionId, usuarioId });
             await createLiquidationVoucherSnapshot({ tx, liquidacionId: pago.liquidacionId, inmobiliariaId, usuarioId, evento: 'ANULACION_COBRO' });
+            if (req.body.liquidacionConsultaId && req.body.liquidacionConsultaId !== pago.liquidacionId) {
+                const viewed = await tx.liquidacion.findFirst({ where: { id: req.body.liquidacionConsultaId, inmobiliariaId, contratoId: pago.contratoId, estado: 'CONFIRMADA', periodo: { gte: liquidacionActualizada.periodo } } });
+                if (!viewed) throw Object.assign(new Error('La liquidación de consulta no corresponde al mismo contrato.'), { statusCode: 400 });
+                await createLiquidationVoucherSnapshot({ tx, liquidacionId: viewed.id, inmobiliariaId, usuarioId, evento: 'ANULACION_COBRO' });
+            }
 
             await tx.auditLog.create({
                 data: {

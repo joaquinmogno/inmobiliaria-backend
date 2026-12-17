@@ -254,7 +254,12 @@ function installPrismaMocks() {
       .filter((item) => item.contratoId === where.contratoId && item.inmobiliariaId === where.inmobiliariaId && item.estado === where.estado)
       .map((item) => ({
         ...item,
-        pagos: createdPagos.filter((pago) => pago.liquidacionId === item.id),
+        version: item.version || 1,
+        montoAlquilerBase: item.montoAlquilerBase || item.netoACobrar,
+        montoHonorarios: item.montoHonorarios || 0,
+        movimientos: createdMovimientos.filter(movement => movement.liquidacionId === item.id),
+        aplicacionesCredito: [], ajustes: [], anticipoAlquiler: null,
+        pagos: createdPagos.filter((pago) => pago.liquidacionId === item.id).map(pago => ({ ...pago, imputacionesCuotas: [] })),
         contrato: {
           propiedad: { direccion: 'Av. Test 123' },
         },

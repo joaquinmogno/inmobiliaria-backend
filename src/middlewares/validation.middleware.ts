@@ -7,13 +7,14 @@ import { normalizePersonDni } from '../utils/person-dni';
 import { normalizePersonCuit } from '../utils/person-identity';
 import { isValidBankAlias, isValidCbu, isValidCuit, normalizeBankAlias, normalizeCbu } from '../utils/bank-account';
 
-export const validateBody = (schema: ZodTypeAny) => {
+export const validateBody = (schema: ZodTypeAny, code?: string) => {
     return (req: Request, res: Response, next: NextFunction) => {
         const result = schema.safeParse(req.body);
 
         if (!result.success) {
             return res.status(400).json({
                 message: 'Datos de entrada inválidos',
+                ...(code ? { code } : {}),
                 errors: result.error.issues.map(issue => ({
                     field: issue.path.join('.'),
                     message: issue.message
