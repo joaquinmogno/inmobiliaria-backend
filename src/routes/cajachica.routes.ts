@@ -376,6 +376,26 @@ router.post('/cierres/:id/reabrir', authenticateToken, requirePermission('caja_c
   }
 });
 
+// An operator can check their own last entries from another device without
+// exposing request keys, stored responses or another user's activity.
+router.get('/operaciones-recientes', authenticateToken, requirePermission('caja_chica.ver'), requirePermission('caja_chica.crear'), async (req: AuthRequest, res) => {
+    const { id: creadoPorId, inmobiliariaId } = req.user!;
+    const scope = { inmobiliariaId, creadoPorId };
+    const select = { id: true, fecha: true, fechaCreacion: true, concepto: true, monto: true, moneda: true } as const;
+    if (req.query.tipo === 'transferencia') {
+        const rows = await prisma.transferenciaInterna.findMany({
+            where: scope, select, orderBy: { id: 'desc' }, take: 5
+        });
+        return res.json(rows);
+    }
+    const rows = await prisma.movimientoCaja.findMany({
+        where: { ...scope, pagoId: null, liquidacionId: null, contratoId: null, reversionDeId: null, transferenciaInternaId: null },
+        select: { ...select, tipo: true, anuladoEn: true, reversion: { select: { id: true } } },
+        orderBy: { id: 'desc' }, take: 5
+    });
+    res.json(rows.map(({ reversion, ...row }) => ({ ...row, revertido: Boolean(reversion) })));
+});
+
 // Resolve a lost response after reload without requiring the original files.
 router.get('/operacion', authenticateToken, requirePermission('caja_chica.crear'), async (req: AuthRequest, res) => {
     const clave = req.get('Idempotency-Key');

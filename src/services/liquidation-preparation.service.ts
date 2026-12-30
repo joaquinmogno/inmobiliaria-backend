@@ -1,4 +1,5 @@
-import { getLiquidationCurrencySummaries, getTenantCollectionStateByCurrency, getOwnerPaymentStateByCurrency, liquidationCurrencyRelations } from './liquidation-currency.service';
+import { parsePagination } from '../utils/pagination';
+import { getLiquidationCurrencySummaries, getTenantCollectionStateByCurrency, getOwnerPaymentStateByCurrency, liquidationBalanceSelect, liquidationCurrencyRelations } from './liquidation-currency.service';
 import { Decimal } from '@prisma/client/runtime/library';
 import { EstadoContrato } from '@prisma/client';
 import { prisma } from '../prisma';
@@ -55,10 +56,10 @@ export const getMonthlyLiquidationPreparation = async (inmobiliariaId: number, p
             ]
         },
         include: {
-            propiedad: true,
+            propiedad: { select: { id: true, direccion: true, piso: true, departamento: true } },
             actasRescision: { select: { id: true }, take: 1 },
-            inquilinos: { where: { esPrincipal: true }, include: { persona: true } },
-            propietarios: { where: { esPrincipal: true }, include: { persona: true } },
+            inquilinos: { where: { esPrincipal: true }, select: { persona: { select: { id: true, nombreCompleto: true } } } },
+            propietarios: { where: { esPrincipal: true }, select: { persona: { select: { id: true, nombreCompleto: true } } } },
             actualizaciones: {
                 select: { fechaActualizacion: true, fechaVigencia: true, montoAnterior: true },
                 orderBy: { fechaActualizacion: 'desc' }
@@ -87,10 +88,11 @@ export const getMonthlyLiquidationPreparation = async (inmobiliariaId: number, p
 
     const overdueContracts = await prisma.liquidacion.findMany({
         where: {
-            inmobiliariaId, estado: 'CONFIRMADA', fechaVencimiento: { lt: argentinaTodayAsDate() },
+            inmobiliariaId, contratoId: { in: contracts.map(contract => contract.id) },
+            estado: 'CONFIRMADA', fechaVencimiento: { lt: argentinaTodayAsDate() },
             contrato: { administrado: true, eliminadoEn: null }
         },
-        include: liquidationCurrencyRelations
+        select: { contratoId: true, ...liquidationBalanceSelect }
     });
     const overdueContractIds = new Set(overdueContracts.filter(item => hasTenantCollectionPending(getTenantCollectionStateByCurrency(item))).map(item => item.contratoId));
 
@@ -256,3 +258,43 @@ export const getMonthlyLiquidationPreparation = async (inmobiliariaId: number, p
         data: rows
     };
 };
+
+type Preparation = Awaited<ReturnType<typeof getMonthlyLiquidationPreparation>>;
+type PreparationRow = Preparation['data'][number];
+
+function matchesState(row: PreparationRow, state: unknown) {
+    const confirmed = row.estadoLiquidacion === 'CONFIRMADA';
+    const tenantDue = hasTenantCollectionPending(row.estadoCobroInquilino);
+    const ownerDue = hasOwnerPaymentPending(row.estadoPagoPropietario);
+    switch (state) {
+        case 'EN_MORA': return row.moraHoy;
+        case 'PENDIENTE_LIQUIDAR': return row.status === 'LISTA' || row.status === 'REVISAR';
+        case 'BORRADOR': case 'ANULADA': return row.estadoLiquidacion === state;
+        case 'PENDIENTE_COBRO': return confirmed && tenantDue;
+        case 'PENDIENTE_PAGO_PROPIETARIO': return confirmed && ownerDue;
+        case 'FINALIZADA': return confirmed && !tenantDue && !ownerDue && !row.vencida;
+        case 'REQUIERE_REVISION': return !row.estadoLiquidacion && !row.descartada && (row.status === 'REVISAR' || row.status === 'NO_ELEGIBLE');
+        case 'OMITIDA': return !row.estadoLiquidacion && row.descartada;
+        default: return true;
+    }
+}
+
+// The indicators cover the full month. Only rows are filtered and paginated.
+// Generation and older clients still receive the complete preparation.
+export function pagePreparation(preparation: Preparation, query: Record<string, unknown>) {
+    const { page, limit } = parsePagination(query.page, query.limit, 30);
+    const search = typeof query.q === 'string' ? query.q.trim().toLocaleLowerCase('es-AR') : '';
+    const rows = preparation.data.filter(row => {
+        if (!matchesState(row, query.estado)) return false;
+        const p = row.propiedad;
+        return [p.direccion, p.piso || '', p.departamento || ''].join(' ').toLocaleLowerCase('es-AR').includes(search);
+    }).sort((a, b) => a.propiedad.direccion.localeCompare(b.propiedad.direccion, 'es-AR') || a.contratoId - b.contratoId);
+    const totalPages = Math.max(1, Math.ceil(rows.length / limit));
+    const current = Math.min(page, totalPages);
+    return {
+        periodo: preparation.periodo,
+        resumen: preparation.resumen,
+        data: rows.slice((current - 1) * limit, current * limit),
+        meta: { page: current, limit, total: rows.length, totalPages }
+    };
+}

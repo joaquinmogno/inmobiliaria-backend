@@ -108,7 +108,7 @@ app.get('/health/live', (_req, res) => {
   res.json({ status: 'ok' });
 });
 
-app.get('/health/ready', async (_req, res) => {
+app.get(['/health/ready', '/api/health/ready'], async (_req, res) => {
   let timeout: NodeJS.Timeout | undefined;
   try {
     await Promise.race([

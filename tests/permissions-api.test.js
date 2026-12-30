@@ -221,7 +221,7 @@ test('HTTP backups: only ADMIN accounts can access', async () => {
   });
 });
 
-test('HTTP backup download audits the real transfer result and correlates failures', async () => {
+test('HTTP backup download audits the real transfer result and correlates failures', async t => {
   installSessionMock('ADMIN');
   const dbDirectory = path.join(TEST_BACKUPS_ROOT, 'db');
   fs.mkdirSync(dbDirectory, { recursive: true });
@@ -266,7 +266,8 @@ test('HTTP backup download audits the real transfer result and correlates failur
       assert.equal(response.status, 200);
       assert.equal(await response.text(), 'backup de prueba PC-013');
     });
-    await new Promise(resolve => setImmediate(resolve));
+    // The download callback removes its temporary file asynchronously before auditing.
+    await t.waitFor(() => assert.ok(auditEvents.length), { timeout: 3000 });
 
     assert.equal(auditEvents.length, 1);
     assert.equal(auditEvents[0].accion, 'DESCARGAR_BACKUP');
@@ -292,4 +293,51 @@ test('HTTP backup download audits the real transfer result and correlates failur
     auditService.log = originalAuditLog;
     fs.rmSync(TEST_BACKUPS_ROOT, { recursive: true, force: true });
   }
+});
+
+test('recent entries are limited to the signed-in operator, agency and requested action', async t => {
+  installSessionMock();
+  const app = express();
+  app.use(cookieParser());
+  app.use('/api/cajachica', require('../dist/routes/cajachica.routes').default);
+  app.use('/api/liquidaciones', require('../dist/routes/liquidaciones.routes').default);
+  const allowed = new Set();
+  t.mock.method(permissionsService, 'userHasPermission', async (_id, _role, action) => allowed.has(action));
+  t.mock.method(auditService, 'log', async () => {});
+  const cases = [
+    ['cajachica/operaciones-recientes', 'movimientoCaja', 'caja_chica.ver', 'caja_chica.crear'],
+    ['cajachica/operaciones-recientes?tipo=transferencia', 'transferenciaInterna', 'caja_chica.ver', 'caja_chica.crear'],
+    ['liquidaciones/35/cobros-recientes', 'pago', 'liquidaciones.ver', 'pagos.crear'],
+    ['liquidaciones/35/entregas-recientes', 'pagoPropietario', 'liquidaciones.ver', 'liquidaciones.pagar_propietario'],
+  ];
+  await withServer(app, async baseUrl => {
+    for (const [route, model, read, create] of cases) {
+      const queries = [];
+      const delegate = prisma[model];
+      prisma[model] = { findMany: async args => { queries.push(args); return []; } };
+      try {
+        const url = new URL('/api/' + route, baseUrl);
+        url.searchParams.set('creadoPorId', '222');
+        url.searchParams.set('inmobiliariaId', '2');
+        const get = () => fetch(url, { headers: authHeaders() });
+        for (const permission of [read, create]) {
+          allowed.clear();
+          allowed.add(permission);
+          assert.equal((await get()).status, 403);
+        }
+        assert.equal(queries.length, 0);
+        allowed.add(read);
+        assert.equal((await get()).status, 200);
+        assert.equal(queries.length, 1);
+        const { where, select, take } = queries[0];
+        assert.equal(where.inmobiliariaId, 1);
+        assert.equal(where.creadoPorId, 9001);
+        if (route.startsWith('liquidaciones/')) assert.equal(where.liquidacionId, 35);
+        assert.equal(take, 5);
+        for (const key of ['clave', 'respuesta', 'adjuntos', 'observaciones', 'cuentaBancaria']) assert.ok(!(key in select));
+      } finally {
+        prisma[model] = delegate;
+      }
+    }
+  });
 });

@@ -138,6 +138,8 @@ test('rejects mismatched extensions and invalid main contract formats', async ()
 
 test('rejects oversized and aborted uploads without leaving temporary files', async () => {
   await withServer(async (baseUrl) => {
+    const atLimit = await uploadFile(baseUrl, '/attachment', 'archivo', 'treinta.pdf', 'application/pdf', new Uint8Array(30 * 1024 * 1024));
+    assert.equal(atLimit.status, 201);
     const beforeOversized = temporaryFiles();
     const oversized = await uploadFile(
       baseUrl,

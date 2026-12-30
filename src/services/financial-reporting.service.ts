@@ -31,7 +31,8 @@ type CashMovementRow = {
   cuenta: 'CAJA' | 'BANCO' | 'TARJETA';
   cuentaBancariaId?: number | null;
   fecha: Date;
-  pagoId: number | null;
+  pagoId?: number | null;
+  esCobroInquilino?: boolean;
   esPagoPropietario: boolean;
   anuladoEn?: Date | null;
   reversionDe?: {
@@ -125,7 +126,7 @@ const accumulateCashMovement = (totals: CashTotals, movement: CashMovementRow) =
     if (cuentaBancaria) { cuentaBancaria.egresos = cuentaBancaria.egresos.plus(monto); cuentaBancaria.saldo = cuentaBancaria.saldo.minus(monto); }
   }
 
-  const isTenantPayment = Boolean(movement.pagoId || movement.reversionDe?.pagoId);
+  const isTenantPayment = movement.esCobroInquilino ?? Boolean(movement.pagoId || movement.reversionDe?.pagoId);
   const isOwnerPayment = movement.esPagoPropietario || Boolean(movement.reversionDe?.esPagoPropietario);
   if (isTenantPayment) totals.cobrosInquilinos = totals.cobrosInquilinos.plus(ingreso ? monto : monto.negated());
   else if (isOwnerPayment) totals.pagosPropietarios = totals.pagosPropietarios.plus(ingreso ? monto.negated() : monto);
@@ -160,30 +161,27 @@ export const calculateCashLedger = (movements: CashMovementRow[], period: Report
 };
 
 export async function getCashLedgerReport(
-  db: Prisma.TransactionClient | any,
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
   inmobiliariaId: number,
   period: ReportPeriod
 ) {
-  const movements = await db.movimientoCaja.findMany({
-    where: {
-      inmobiliariaId,
-      fecha: { lt: period.finExclusivo }
-    },
-    select: {
-      tipo: true,
-      monto: true,
-      moneda: true,
-      cuenta: true,
-      cuentaBancariaId: true,
-      fecha: true,
-      pagoId: true,
-      esPagoPropietario: true,
-      anuladoEn: true,
-      reversionDe: {
-        select: { pagoId: true, esPagoPropietario: true, anuladoEn: true }
-      }
-    }
-  });
+  // Split the opening balance and the selected month in a single snapshot.
+  // MIN(fecha) represents its bucket. The existing decimal reducer still owns
+  // account totals, card spending, payment signs and custody classifications.
+  const movements = await db.$queryRaw<CashMovementRow[]>`
+    SELECT m.tipo, m.moneda, m.cuenta, m."cuentaBancariaId",
+           (m."pagoId" IS NOT NULL OR original."pagoId" IS NOT NULL) AS "esCobroInquilino",
+           (m."esPagoPropietario" OR COALESCE(original."esPagoPropietario", false)) AS "esPagoPropietario",
+           MIN(m.fecha) AS fecha, SUM(m.monto) AS monto
+      FROM "MovimientoCaja" m
+      LEFT JOIN "MovimientoCaja" original
+        ON original.id = m."reversionDeId" AND original."inmobiliariaId" = m."inmobiliariaId"
+     WHERE m."inmobiliariaId" = ${inmobiliariaId}
+       AND m.fecha < ${period.finExclusivo.toISOString().slice(0, 10)}::date
+       AND m."anuladoEn" IS NULL AND original."anuladoEn" IS NULL
+       AND m.tipo <> 'DESCUENTO'
+     GROUP BY 1, 2, 3, 4, 5, 6, (m.fecha >= ${period.inicio.toISOString().slice(0, 10)}::date)
+  `;
   return calculateCashLedger(movements, period);
 }
 

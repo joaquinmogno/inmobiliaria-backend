@@ -1,5 +1,5 @@
 import { Decimal } from '@prisma/client/runtime/library';
-import { getLiquidationCurrencyDecimalSummaries, liquidationCurrencyRelations } from '../services/liquidation-currency.service';
+import { getLiquidationCurrencyDecimalSummaries, liquidationBalanceSelect } from '../services/liquidation-currency.service';
 import { Router } from 'express';
 import { prisma } from '../prisma';
 import { authenticateToken, AuthRequest } from '../middlewares/auth.middleware';
@@ -13,6 +13,32 @@ import { getDashboardPermissionScope } from '../services/dashboard-cache.service
 import { getOutstandingOwnerAdvances, summarizeOwnerAdvanceAging } from '../services/owner-advance.service';
 
 const router = Router();
+
+async function countPendingLiquidations(inmobiliariaId: number, today: Date) {
+    const totals = { liquidacionesVencidas: 0, cobrosPendientes: 0, pagosPropietarioPendientes: 0 };
+    const batchSize = 250;
+    let lastId = 0;
+    for (;;) {
+        const rows = await prisma.liquidacion.findMany({
+            where: { inmobiliariaId, estado: 'CONFIRMADA', id: { gt: lastId } },
+            select: { id: true, fechaVencimiento: true, ...liquidationBalanceSelect },
+            orderBy: { id: 'asc' },
+            take: batchSize
+        });
+        for (const row of rows) {
+            const currencies = getLiquidationCurrencyDecimalSummaries(row);
+            if (currencies.some(item => item.saldoInquilino.greaterThan(0))) {
+                totals.cobrosPendientes++;
+                if (row.fechaVencimiento && row.fechaVencimiento < today) totals.liquidacionesVencidas++;
+            }
+            if (currencies.some(item => item.saldoPropietario.greaterThan(0) || item.saldoACobrarPropietario.greaterThan(0))) {
+                totals.pagosPropietarioPendientes++;
+            }
+        }
+        if (rows.length < batchSize) return totals;
+        lastId = rows[rows.length - 1].id;
+    }
+}
 
 router.use(authenticateToken);
 
@@ -58,20 +84,12 @@ router.get('/dashboard', requirePermission('reportes.dashboard.ver'), async (req
                         lte: addCalendarDays(today, 60) // Próximos 60 días
                     }
                 }
-            })
-            , canViewLiquidations ? prisma.liquidacion.findMany({ where: { inmobiliariaId, estado: 'CONFIRMADA' }, include: liquidationCurrencyRelations }) : Promise.resolve([])
+            }),
+            canViewLiquidations ? countPendingLiquidations(inmobiliariaId, today)
+                : { liquidacionesVencidas: 0, cobrosPendientes: 0, pagosPropietarioPendientes: 0 }
         ]);
 
-        let liquidacionesVencidas = 0, cobrosPendientes = 0, pagosPropietarioPendientes = 0;
-        for (const row of operationalLiquidations) {
-            const currencies = getLiquidationCurrencyDecimalSummaries(row);
-            if (currencies.some(item => item.saldoInquilino.greaterThan(0))) {
-                cobrosPendientes++;
-                if (row.fechaVencimiento && row.fechaVencimiento < today) liquidacionesVencidas++;
-            }
-            if (currencies.some(item => item.saldoPropietario.greaterThan(0) || item.saldoACobrarPropietario.greaterThan(0))) pagosPropietarioPendientes++;
-        }
-
+        const { liquidacionesVencidas, cobrosPendientes, pagosPropietarioPendientes } = operationalLiquidations;
         const emptyMetrics = {
             recaudadoTotal: 0,
             gananciaBruta: 0,

@@ -87,3 +87,6 @@ export function argentinaDayRange(value: string) {
         end: new Date(`${nextDate}T00:00:00-03:00`)
     };
 }
+
+export const firstDayOfUtcMonth = (date: Date) => new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1));
+export const monthNumber = (date: Date) => date.getUTCFullYear() * 12 + date.getUTCMonth();

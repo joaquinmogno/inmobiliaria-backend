@@ -7,7 +7,8 @@ import { requirePermission } from '../middlewares/permissions.middleware';
 import { prisma } from '../prisma';
 import { auditService } from '../services/audit.service';
 import { argentinaTodayAsDate, parseDateOnly } from '../utils/argentina-date';
-import { getMonthlyLiquidationPreparation } from '../services/liquidation-preparation.service';
+import { cached } from '../services/performance-cache.service';
+import { getMonthlyLiquidationPreparation, pagePreparation } from '../services/liquidation-preparation.service';
 import { getVoucherSummary, readLiquidationVoucherSnapshot, restoreVoucherSnapshotCurrencies } from '../services/liquidation-voucher.service';
 import { buildOwnerPaymentHistory } from '../services/owner-payment-history.service';
 import { getAgencyAdvanceExposure, getOwnerPaymentSettlement, getTenantSettlement } from '../services/tenant-credit.service';
@@ -131,6 +132,27 @@ router.get('/', requirePermission('liquidaciones.ver'), withPagination(50), asyn
     }
 });
 
+// Read the actual postings, including later reversals. Never return the stored
+// operation response, which can contain bank details and internal notes.
+for (const owner of [false, true]) {
+    const path = owner ? '/:id/entregas-recientes' : '/:id/cobros-recientes';
+    const permission = owner ? 'liquidaciones.pagar_propietario' : 'pagos.crear';
+    router.get(path, requirePermission('liquidaciones.ver'), requirePermission(permission), async (req: AuthRequest, res) => {
+        const liquidacionId = Number(req.params.id);
+        if (!Number.isSafeInteger(liquidacionId) || liquidacionId < 1) {
+            return res.status(400).json({ message: 'Liquidación inválida' });
+        }
+        const { id: creadoPorId, inmobiliariaId } = req.user!;
+        const query = {
+            where: { inmobiliariaId, liquidacionId, creadoPorId },
+            select: { id: true, fechaPago: true, fechaCreacion: true, monto: true, moneda: true, anuladoEn: true },
+            orderBy: { id: 'desc' }, take: 5
+        } as const;
+        const rows = owner ? await prisma.pagoPropietario.findMany(query) : await prisma.pago.findMany(query);
+        res.json(rows.map(({ fechaPago, ...row }) => ({ ...row, fecha: fechaPago })));
+    });
+}
+
 router.get('/preparacion', requirePermission('liquidaciones.ver'), async (req, res) => {
     const { inmobiliariaId } = (req as AuthRequest).user!;
     const periodo = String(req.query.periodo || '');
@@ -138,7 +160,11 @@ router.get('/preparacion', requirePermission('liquidaciones.ver'), async (req, r
         return res.status(400).json({ message: 'El período debe tener formato YYYY-MM-01', code: 'INVALID_LIQUIDATION_PERIOD' });
     }
     try {
-        const preparation = await getMonthlyLiquidationPreparation(inmobiliariaId, parseDateOnly(periodo));
+        const paginated = req.query.page !== undefined;
+        const prepare = () => getMonthlyLiquidationPreparation(inmobiliariaId, parseDateOnly(periodo));
+        const preparation = paginated
+            ? await cached('inmobiliaria:' + inmobiliariaId + ':preparacion:' + periodo, 15_000, prepare)
+            : await prepare();
         await auditService.log({
             usuarioId: (req as AuthRequest).user!.id,
             inmobiliariaId,
@@ -146,7 +172,7 @@ router.get('/preparacion', requirePermission('liquidaciones.ver'), async (req, r
             entidad: 'Liquidacion',
             detalle: JSON.stringify({ periodo, resumen: preparation.resumen })
         });
-        res.json(preparation);
+        res.json(paginated ? pagePreparation(preparation, req.query) : preparation);
     } catch (error) {
         console.error('Error preparing monthly liquidations:', error);
         res.status(500).json({ message: 'No se pudo preparar el período' });

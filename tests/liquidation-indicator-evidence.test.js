@@ -24,3 +24,22 @@ test('monthly total counts contracts, and resolved payments do not fabricate adm
   assert.equal(result.data[1].fechaLiquidacion, closedAt);
   assert.equal(result.data[1].cerradoPorId, 7);
 });
+
+test('paginar direcciones conserva el resumen global y respeta mora, pagos y estados cruzados', () => {
+  const { pagePreparation } = require('../dist/services/liquidation-preparation.service');
+  const data = ['Córdoba', 'Azcuénaga', 'Alberdi'].map((direccion, i) => ({
+    contratoId: i + 1, propiedad: { direccion, piso: '3', departamento: 'A' },
+    estadoLiquidacion: 'CONFIRMADA', estadoCobroInquilino: i ? 'PARCIAL' : 'COBRADO',
+    estadoPagoPropietario: i ? 'PENDIENTE' : 'PAGADO', moraHoy: i === 2
+  }));
+  const prep = { data, resumen: { total: 3 } };
+  const result = pagePreparation(prep, { estado: 'PENDIENTE_COBRO', q: '3 a', page: '2', limit: 1 });
+  assert.deepEqual(result.meta, { total: 2, totalPages: 2, page: 2, limit: 1 });
+  assert.equal(result.data[0].contratoId, 2);
+  assert.equal(result.resumen.total, 3);
+  assert.equal(pagePreparation(prep, { estado: 'EN_MORA' }).data[0].contratoId, 3);
+  assert.equal(pagePreparation(prep, { estado: 'PENDIENTE_PAGO_PROPIETARIO' }).meta.total, 2);
+  assert.equal(pagePreparation(prep, { estado: 'FINALIZADA' }).meta.total, 1);
+  assert.equal(pagePreparation(prep, { q: 'sin resultados', page: 54 }).meta.page, 1);
+  assert.equal(data[0].contratoId, 1);
+});

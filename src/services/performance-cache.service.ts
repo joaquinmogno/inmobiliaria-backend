@@ -10,7 +10,12 @@ export async function cached<T>(key: string, ttlMs: number, loader: () => Promis
     if (pending) return pending;
 
     const promise = loader().then(value => {
-        if (inFlight.get(key) === promise) cache.set(key, { value, expiresAt: Date.now() + ttlMs });
+        if (inFlight.get(key) === promise) {
+            // Monthly workspaces use one key per agency and period. Do not retain expired portfolios.
+            const now = Date.now();
+            for (const [id, entry] of cache) if (entry.expiresAt <= now) cache.delete(id);
+            cache.set(key, { value, expiresAt: now + ttlMs });
+        }
         return value;
     }).finally(() => {
         if (inFlight.get(key) === promise) inFlight.delete(key);

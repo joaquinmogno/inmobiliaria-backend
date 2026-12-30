@@ -64,6 +64,14 @@ export const liquidationCurrencyRelations = {
     aplicacionesCredito: { select: { monto: true, creditoInquilino: { select: { moneda: true } } } }
 } satisfies Prisma.LiquidacionInclude;
 
+// Fields needed to calculate both sides without loading notes or bank details.
+export const liquidationBalanceSelect = {
+    moneda: true, montoHonorarios: true, pagaHonorarios: true,
+    netoACobrar: true, montoPropietario: true, montoAlquilerAnticipado: true,
+    cobradoPropietarioARS: true, cobradoPropietarioUSD: true,
+    ...liquidationCurrencyRelations
+} satisfies Prisma.LiquidacionSelect;
+
 const sumRows = (rows: AmountWithCurrency[]) => rows.reduce((total, row) => total.plus(asDecimal(row.monto)), new Decimal(0));
 
 /**

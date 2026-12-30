@@ -8,6 +8,7 @@
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
     "start": "node dist/server.js",
+    "verify:restore": "node scripts/verify-backup-restore.cjs",
     "setup:installation": "node dist/scripts/setup-installation.js"
   },
   "keywords": [],

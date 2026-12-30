@@ -175,22 +175,22 @@ test('cash ledger preserves a closed-period payout and records its correction in
   assert.equal(septemberLedger.saldoAlCierre.ARS.saldo, -100);
 });
 
-test('cash ledger query retains originals only to classify their reversals economically', async () => {
-  let query;
-  await getCashLedgerReport({
-    movimientoCaja: {
-      findMany: async (args) => {
-        query = args;
-        return [];
-      },
-    },
-  }, 77, getMonthlyReportPeriod(2026, 9));
-
-  assert.equal(query.where.inmobiliariaId, 77);
-  assert.equal(query.where.anuladoEn, undefined);
-  assert.deepEqual(query.where.fecha, { lt: new Date('2026-10-01T00:00:00.000Z') });
-  assert.equal(query.select.anuladoEn, true);
-  assert.equal(query.select.reversionDe.select.anuladoEn, true);
+test('cash aggregation binds agency and date limits and keeps both economic buckets', async () => {
+  const period = getMonthlyReportPeriod(2026, 9);
+  const report = await getCashLedgerReport({
+    $queryRaw: async (sql, ...values) => {
+      assert.deepEqual(values, [77, '2026-10-01', '2026-09-01']);
+      assert.match(sql.join('?'), /original\."anuladoEn" IS NULL/);
+      return [
+        { tipo: 'INGRESO', monto: '19.50', moneda: 'ARS', cuenta: 'CAJA', fecha: new Date('2026-08-31'), esCobroInquilino: true },
+        { tipo: 'EGRESO', monto: '9.25', moneda: 'ARS', cuenta: 'CAJA', fecha: period.inicio, esPagoPropietario: true }
+      ];
+    }
+  }, 77, period);
+  assert.equal(report.saldoAlCierre.ARS.saldo, 10.25);
+  assert.equal(report.saldoAlCierre.ARS.cobrosInquilinos, 19.5);
+  assert.equal(report.movimientosDelPeriodo.ARS.saldo, -9.25);
+  assert.equal(report.movimientosDelPeriodo.ARS.pagosPropietarios, 9.25);
 });
 
 test('accrued report uses liquidation period and payment application only to expose its outstanding balance', () => {
