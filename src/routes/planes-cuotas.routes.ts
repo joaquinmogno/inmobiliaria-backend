@@ -113,18 +113,16 @@ router.post('/', requirePermission('liquidaciones.editar'), validateBody(planCuo
                 }))
             });
 
+            await auditService.log({
+                usuarioId,
+                inmobiliariaId,
+                accion: 'CREAR_PLAN_CUOTAS',
+                entidad: 'PlanCuotas',
+                entidadId: newPlan.id,
+                detalle: `Plan creado: ${concepto}, ${cantidadCuotas} cuotas por un total de ${formatCurrency(Number(montoTotal), contrato.moneda)}`
+            }, tx);
             return newPlan;
         });
-
-        await auditService.log({
-            usuarioId,
-            inmobiliariaId,
-            accion: 'CREAR_PLAN_CUOTAS',
-            entidad: 'PlanCuotas',
-            entidadId: plan.id,
-            detalle: `Plan creado: ${concepto}, ${cantidadCuotas} cuotas por un total de ${formatCurrency(Number(montoTotal), contrato.moneda)}`
-        });
-
         res.status(201).json(plan);
     } catch (error) {
         console.error('Error creating plan cuotas:', error);
@@ -229,12 +227,12 @@ router.post('/:id/cancelar', requirePermission('liquidaciones.editar'), requireR
             if (!current) throw Object.assign(new Error('Plan no encontrado'), { statusCode: 404, code: 'INSTALLMENT_PLAN_NOT_FOUND' });
             const pendientes = assertPlanHasAvailableInstallments(current);
             await tx.cuotaPlan.updateMany({ where: { id: { in: pendientes.map(cuota => cuota.id) }, estado: EstadoCuota.PENDIENTE }, data: { estado: EstadoCuota.CANCELADA } });
+            await auditService.log({ usuarioId, inmobiliariaId, accion: 'CANCELAR_PLAN_CUOTAS', entidad: 'PlanCuotas', entidadId: planId, severidad: 'WARNING', detalle: `Plan cancelado. Motivo: ${motivo}` }, tx);
             return tx.planCuotas.update({
                 where: { id: current.id },
                 data: { estado: EstadoPlanCuotas.CANCELADO, motivoCierre: motivo, fechaCierre: new Date(), cerradoPorId: usuarioId }
             });
         }, { isolationLevel: 'Serializable' });
-        await auditService.log({ usuarioId, inmobiliariaId, accion: 'CANCELAR_PLAN_CUOTAS', entidad: 'PlanCuotas', entidadId: planId, severidad: 'WARNING', detalle: `Plan cancelado. Motivo: ${motivo}` });
         res.json({ message: 'Plan cancelado; sus cuotas pendientes quedaron preservadas como canceladas', plan });
     } catch (error: any) {
         res.status(error.statusCode || 400).json({ message: error.message || 'No se pudo cancelar el plan', code: error.code, details: error.details });
@@ -251,12 +249,12 @@ router.post('/:id/condonar', requirePermission('liquidaciones.editar'), requireR
             if (!current) throw Object.assign(new Error('Plan no encontrado'), { statusCode: 404, code: 'INSTALLMENT_PLAN_NOT_FOUND' });
             const pendientes = assertPlanHasAvailableInstallments(current);
             await tx.cuotaPlan.updateMany({ where: { id: { in: pendientes.map(cuota => cuota.id) }, estado: EstadoCuota.PENDIENTE }, data: { estado: EstadoCuota.CONDONADA } });
+            await auditService.log({ usuarioId, inmobiliariaId, accion: 'CONDONAR_PLAN_CUOTAS', entidad: 'PlanCuotas', entidadId: planId, severidad: 'WARNING', detalle: `Plan condonado. Motivo: ${motivo}` }, tx);
             return tx.planCuotas.update({
                 where: { id: current.id },
                 data: { estado: EstadoPlanCuotas.CONDONADO, motivoCierre: motivo, fechaCierre: new Date(), cerradoPorId: usuarioId }
             });
         }, { isolationLevel: 'Serializable' });
-        await auditService.log({ usuarioId, inmobiliariaId, accion: 'CONDONAR_PLAN_CUOTAS', entidad: 'PlanCuotas', entidadId: planId, severidad: 'WARNING', detalle: `Plan condonado. Motivo: ${motivo}` });
         res.json({ message: 'Plan condonado; sus cuotas pendientes quedaron preservadas como condonadas', plan });
     } catch (error: any) {
         res.status(error.statusCode || 400).json({ message: error.message || 'No se pudo condonar el plan', code: error.code, details: error.details });
@@ -305,12 +303,12 @@ router.post('/:id/reprogramar', requirePermission('liquidaciones.editar'), requi
                 where: { id: current.id },
                 data: { estado: EstadoPlanCuotas.REPROGRAMADO, motivoCierre: motivo, fechaCierre: new Date(), cerradoPorId: usuarioId }
             });
+            await auditService.log({
+                usuarioId, inmobiliariaId, accion: 'REPROGRAMAR_PLAN_CUOTAS', entidad: 'PlanCuotas', entidadId: planId, severidad: 'WARNING',
+                detalle: JSON.stringify({ motivo, planSucesorId: successor.id, montoTotal, cantidadCuotas, fechaPrimeraCuota, pendienteAnterior: previousSummary.montoPendienteDisponible, variacionTotal: new Decimal(montoTotal).minus(previousSummary.montoPendienteDisponible).toFixed(2), importeCuotasPagadas: previousSummary.montoCuotasPagadas })
+            }, tx);
             return { original, successor, resumenAnterior: previousSummary };
         }, { isolationLevel: 'Serializable' });
-        await auditService.log({
-            usuarioId, inmobiliariaId, accion: 'REPROGRAMAR_PLAN_CUOTAS', entidad: 'PlanCuotas', entidadId: planId, severidad: 'WARNING',
-            detalle: JSON.stringify({ motivo, planSucesorId: result.successor.id, montoTotal, cantidadCuotas, fechaPrimeraCuota, pendienteAnterior: result.resumenAnterior.montoPendienteDisponible, variacionTotal: new Decimal(montoTotal).minus(result.resumenAnterior.montoPendienteDisponible).toFixed(2), importeCuotasPagadas: result.resumenAnterior.montoCuotasPagadas })
-        });
         res.status(201).json({ message: 'Plan reprogramado; se creó un plan sucesor y se conservó el anterior', ...result });
     } catch (error: any) {
         res.status(error.statusCode || 400).json({ message: error.message || 'No se pudo reprogramar el plan', code: error.code, details: error.details });

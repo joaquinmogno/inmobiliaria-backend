@@ -763,18 +763,16 @@ router.put('/:id', requirePermission('contratos.editar'), upload.single('pdf'), 
                 }
             });
             await syncPropertyOccupancy(tx, [contract.propiedadId]);
+            await auditService.log({
+                usuarioId: (req as AuthRequest).user!.id,
+                inmobiliariaId,
+                accion: 'ACTUALIZAR_CONTRATO',
+                entidad: 'Contrato',
+                entidadId: Number(id),
+                detalle: compactChanges(changes)
+            }, tx);
             return result;
         }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-        
-        await auditService.log({
-            usuarioId: (req as AuthRequest).user!.id,
-            inmobiliariaId,
-            accion: 'ACTUALIZAR_CONTRATO',
-            entidad: 'Contrato',
-            entidadId: Number(id),
-            detalle: compactChanges(changes)
-        });
-
         res.json(updated);
     } catch (error) {
         if (uploadedFilePath) await removeUploadedFile(uploadedFilePath);
@@ -891,18 +889,16 @@ router.post('/:id/actualizar', requirePermission('contratos.editar'), validateBo
                 }
             });
 
+            await auditService.log({
+                usuarioId: (req as AuthRequest).user!.id,
+                inmobiliariaId,
+                accion: 'ACTUALIZAR_ALQUILER_CON_HISTO',
+                entidad: 'Contrato',
+                entidadId: Number(id),
+                detalle: `Actualización de monto de alquiler: ${formatCurrency(contrato.montoAlquiler.toString(), contrato.moneda)} -> ${formatCurrency(montoNuevo, contrato.moneda)}`
+            }, tx);
             return actualizado;
         }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-
-        await auditService.log({
-            usuarioId: (req as AuthRequest).user!.id,
-            inmobiliariaId,
-            accion: 'ACTUALIZAR_ALQUILER_CON_HISTO',
-            entidad: 'Contrato',
-            entidadId: Number(id),
-            detalle: `Actualización de monto de alquiler: ${formatCurrency(contrato.montoAlquiler.toString(), contrato.moneda)} -> ${formatCurrency(montoNuevo, contrato.moneda)}`
-        });
-
         invalidatePerformanceCache(inmobiliariaId);
         res.json(result);
     } catch (error) {

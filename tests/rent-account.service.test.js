@@ -42,3 +42,18 @@ test('descuentos y ajustes explícitos reducen el alquiler exigible sin alterar 
     const result = summarizeRentPeriod(row({ netoACobrar: 1200, movimientos: [rent, { ...rent, id: 2, tipo: 'DESCUENTO', concepto: 'Descuento', monto: 100, montoAlquiler: 100, fechaCreacion: day }], ajustes: [{ id: 3, tipo: 'CREDITO', concepto: 'Acuerdo', impactoInquilino: -200, montoAlquiler: 200, fechaCreacion: day }] }));
     assert.equal(result.alquiler, 1200); assert.equal(result.saldo, 1200);
 });
+
+test('un importe ya devuelto no cubre un débito posterior de alquiler', () => {
+    const result = summarizeRentPeriod(row({
+        netoACobrar: 1400, pagos: [payment(1500, { montoAlquiler: 1500 })],
+        creditosInquilinoOrigen: [{ moneda: 'ARS', montoOriginal: 200 }],
+        ajustes: [
+            { id: 3, tipo: 'CREDITO', concepto: 'Reducción', fechaCreacion: day, montoAlquiler: 200, impactoInquilino: -200 },
+            { id: 4, tipo: 'DEBITO', concepto: 'Adicional', fechaCreacion: day, montoAlquiler: 100, impactoInquilino: 100 }
+        ]
+    }));
+    assert.equal(result.partidas[0].monto, 1500);
+    assert.equal(result.cobrado, 1300);
+    assert.equal(result.saldo, 100);
+    assert.equal(result.canceladoEn, null);
+});

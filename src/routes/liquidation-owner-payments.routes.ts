@@ -1,3 +1,4 @@
+import { issuedCreditAmounts } from '../services/tenant-credit.service';
 import { resolvePaymentCard } from '../services/credit-card.service';
 import { financialOperation, financialError } from '../services/financial-operation.service';
 import { Router } from 'express';
@@ -40,6 +41,7 @@ router.patch('/:id/pagar-propietario', requirePermission('liquidaciones.pagar_pr
                 include: {
                     movimientos: true,
                     propietarioPago: true,
+                    creditosInquilinoOrigen: issuedCreditAmounts,
                     pagos: { where: { anuladoEn: null }, select: { monto: true, moneda: true } },
                     pagosPropietario: { where: { anuladoEn: null }, select: { monto: true, moneda: true } },
                     contrato: {
@@ -71,9 +73,7 @@ router.patch('/:id/pagar-propietario', requirePermission('liquidaciones.pagar_pr
             if (montoAPagar.greaterThan(saldoPropietario)) {
                 throw Object.assign(new Error(`El pago supera el saldo pendiente del propietario (${formatCurrency(saldoPropietario.toString(), paymentCurrency)})`), { statusCode: 409, code: 'OWNER_PAYMENT_EXCEEDS_BALANCE' });
             }
-            const totalCobrado = liquidacion.pagos
-                .filter(pago => pago.moneda === paymentCurrency)
-                .reduce((sum, pago) => sum.plus(pago.monto), new Decimal(0));
+            const totalCobrado = new Decimal(currencySummary?.cobradoInquilino || 0);
             // Sólo el efectivo ya cobrado puede financiar esta entrega. El
             // excedente es capital propio expuesto, aunque el inquilino tenga
             // créditos aplicados que reduzcan su deuda documental.
@@ -310,6 +310,7 @@ router.post(
                     where: { id: liquidacionId },
                     include: {
                         movimientos: true,
+                        creditosInquilinoOrigen: issuedCreditAmounts,
                         pagos: { where: { anuladoEn: null }, select: { monto: true, moneda: true } },
                         pagosPropietario: { where: { anuladoEn: null }, select: { monto: true, moneda: true } },
                         aplicacionesCredito: { select: { monto: true } }
@@ -326,6 +327,10 @@ router.post(
                     }
                 });
                 await createLiquidationVoucherSnapshot({ tx, liquidacionId, inmobiliariaId, usuarioId, evento: 'ANULACION_PAGO_PROPIETARIO' });
+                await auditService.log({
+                    usuarioId, inmobiliariaId, accion: 'ANULAR_PAGO_PROPIETARIO', entidad: 'PagoPropietario', entidadId: pagoPropietarioId,
+                    severidad: 'WARNING', detalle: `Entrega de propietario #${pagoPropietarioId} anulada. Motivo: ${motivo}.`
+                }, tx);
                 return {
                     liquidacion: updated,
                     pagoPropietarioId: pago.id,
@@ -333,11 +338,6 @@ router.post(
                     asientoHistoricoConservado: originalPeriodClosed
                 };
             }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-
-            await auditService.log({
-                usuarioId, inmobiliariaId, accion: 'ANULAR_PAGO_PROPIETARIO', entidad: 'PagoPropietario', entidadId: pagoPropietarioId,
-                severidad: 'WARNING', detalle: `Entrega de propietario #${pagoPropietarioId} anulada. Motivo: ${motivo}.`
-            });
             invalidatePerformanceCache(inmobiliariaId);
             res.json(result);
         } catch (error: any) {

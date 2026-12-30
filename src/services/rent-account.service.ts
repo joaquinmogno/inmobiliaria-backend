@@ -1,3 +1,4 @@
+import { issuedCreditAmounts } from './tenant-credit.service';
 import { createHash } from 'crypto';
 import { Prisma } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
@@ -8,6 +9,7 @@ import { argentinaDateOnly } from '../utils/argentina-date';
 export const rentAccountRelations = {
     movimientos: true,
     pagos: { include: { imputacionesCuotas: true }, orderBy: [{ fechaPago: 'asc' }, { id: 'asc' }] },
+    creditosInquilinoOrigen: issuedCreditAmounts,
     aplicacionesCredito: { include: { creditoInquilino: true } },
     ajustes: true,
     anticipoAlquiler: true
@@ -43,10 +45,13 @@ export function summarizeRentPeriod(row: Row) {
     }, amount(0));
     const charge = Decimal.max(0, amount(row.montoAlquilerBase).plus(adjustment).minus(sum('DESCUENTO')));
     const prepaid = Decimal.min(charge, amount(row.montoAlquilerAnticipado));
-    const cash = sum('PAGO');
+    const summary = getLiquidationCurrencySummaries(row).find(s => s.moneda === row.moneda);
+    // The payment receipt remains intact, but cash withdrawn by earlier notes
+    // cannot settle a later debit on the same rent account.
+    const cash = Decimal.min(sum('PAGO'), amount(summary?.cobradoInquilino));
     const credit = sum('CREDITO');
     const balance = Decimal.max(0, charge.minus(prepaid).minus(cash).minus(credit));
-    const totalBalance = getLiquidationCurrencySummaries(row).find(s => s.moneda === row.moneda)?.saldoInquilino || 0;
+    const totalBalance = summary?.saldoInquilino || 0;
     const grossRent = row.ajustes.reduce((s, a) => amount(a.impactoInquilino).greaterThan(0) ? s.plus(active.find(p => p.tipo === 'AJUSTE' && p.id === a.id)?.alquiler || 0) : s, amount(row.montoAlquilerBase));
     const pendingReview = active.some(p => p.alquiler == null || p.alquiler > p.maximoAlquiler)
         || cash.plus(credit).plus(prepaid).greaterThan(grossRent)

@@ -1,6 +1,8 @@
 import creditCardRoutes from './routes/credit-card.routes';
 import express from 'express';
 import cors from 'cors';
+import { createHash } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
 import path from 'path';
 import cookieParser from 'cookie-parser';
 import authRoutes from './routes/auth.routes';
@@ -108,6 +110,18 @@ app.get('/health/live', (_req, res) => {
   res.json({ status: 'ok' });
 });
 
+// Identify the deployed code once at startup, without hashing configuration or user data.
+const buildId = (() => {
+  const hash = createHash('sha256');
+  const extension = path.extname(__filename);
+  const files = readdirSync(__dirname, { recursive: true, encoding: 'utf8' })
+    .filter(file => file.endsWith(extension)).sort();
+  for (const file of files) {
+    hash.update(file).update('\0').update(readFileSync(path.join(__dirname, file))).update('\0');
+  }
+  return hash.digest('hex').slice(0, 16);
+})();
+
 app.get(['/health/ready', '/api/health/ready'], async (_req, res) => {
   let timeout: NodeJS.Timeout | undefined;
   try {
@@ -117,7 +131,7 @@ app.get(['/health/ready', '/api/health/ready'], async (_req, res) => {
         timeout = setTimeout(() => reject(new Error('Database readiness timeout')), 3000);
       })
     ]);
-    res.json({ status: 'ready', database: 'ok' });
+    res.set('X-PropControl-Build', buildId).json({ status: 'ready', database: 'ok' });
   } catch {
     res.status(503).json({ status: 'not_ready', database: 'unavailable' });
   } finally {

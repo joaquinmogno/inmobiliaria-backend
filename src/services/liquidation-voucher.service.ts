@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
-import { getTenantSettlement } from './tenant-credit.service';
+import { issuedCreditAmounts, getTenantSettlement } from './tenant-credit.service';
 import { getLiquidationCurrencySummaries } from './liquidation-currency.service';
 import { getRentAccount } from './rent-account.service';
 
@@ -79,7 +79,7 @@ export type LiquidationVoucherSnapshot = {
         impactoPropietario: number;
         fechaCreacion: string;
         creadoPor: { id: number; nombreCompleto: string };
-        creditoInquilino: { id: number; saldoPendiente: number; estado: string; destino: string } | null;
+        creditoInquilino: { id: number; montoOriginal?: number; saldoPendiente: number; estado: string; destino: string } | null;
     }>;
 };
 
@@ -217,7 +217,7 @@ export const createLiquidationVoucherSnapshot = async ({
                 estado: 'CONFIRMADA',
                 periodo: { lt: liquidacion.periodo }
             },
-            include: { pagos: { where: { anuladoEn: null } }, aplicacionesCredito: true },
+            include: { pagos: { where: { anuladoEn: null } }, aplicacionesCredito: true, creditosInquilinoOrigen: issuedCreditAmounts },
             orderBy: { periodo: 'asc' }
         })
     ]);
@@ -330,6 +330,7 @@ export const createLiquidationVoucherSnapshot = async ({
             creadoPor: item.creadoPor,
             creditoInquilino: item.creditoInquilino ? {
                 id: item.creditoInquilino.id,
+                montoOriginal: asNumber(item.creditoInquilino.montoOriginal),
                 saldoPendiente: asNumber(item.creditoInquilino.saldoPendiente),
                 estado: item.creditoInquilino.estado,
                 destino: item.creditoInquilino.destino
@@ -404,6 +405,8 @@ export const voucherSnapshotToPdfData = (snapshot: LiquidationVoucherSnapshot) =
     destinatarioNotaLiquidacion: snapshot.liquidacion.destinatarioNotaLiquidacion || 'AMBOS',
     movimientos: snapshot.movimientos,
     pagos: snapshot.pagos,
+    creditosInquilinoOrigen: (snapshot.ajustes || []).flatMap(item => item.creditoInquilino?.montoOriginal != null
+        ? [{ montoOriginal: item.creditoInquilino.montoOriginal, moneda: snapshot.liquidacion.moneda }] : []),
     pagosPropietario: snapshot.pagosPropietario || [],
     aplicacionesCredito: snapshot.aplicacionesCredito.map(item => ({
         ...item,

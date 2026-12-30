@@ -82,6 +82,7 @@ export const pagoPropietarioSchema = z.object({
 });
 
 export const ajusteLiquidacionSchema = z.object({
+    expectedVersion: z.coerce.number().int().positive().optional(),
     tipo: z.enum(['CREDITO', 'DEBITO']),
     concepto: requiredText('El concepto', 255),
     motivo: requiredText('El motivo', 1000).refine(value => value.length >= 5, { message: 'El motivo debe tener al menos 5 caracteres' }),

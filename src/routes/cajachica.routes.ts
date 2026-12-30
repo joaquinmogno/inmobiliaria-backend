@@ -289,7 +289,7 @@ router.post('/cierres', authenticateToken, requirePermission('caja_chica.cerrar'
   }
 
   try {
-    const { cierre, transition } = await prisma.$transaction(async tx => {
+    const cierre = await prisma.$transaction(async tx => {
       const cuentaBancariaId = body.cuenta === CuentaCaja.BANCO ? Number(body.cuentaBancariaId) : null;
       if (cuentaBancariaId) {
         const cuentaBancaria = await tx.cuentaBancaria.findFirst({
@@ -312,7 +312,7 @@ router.post('/cierres', authenticateToken, requirePermission('caja_chica.cerrar'
         throw Object.assign(new Error('Indicá el motivo de la diferencia de cierre'), { statusCode: 400, code: 'CASH_CLOSING_DIFFERENCE_REASON_REQUIRED' });
       }
 
-      return closeCashPeriod(tx, {
+      const { cierre, transition } = await closeCashPeriod(tx, {
         inmobiliariaId,
         periodo,
         cuenta: body.cuenta as CuentaCaja,
@@ -324,15 +324,16 @@ router.post('/cierres', authenticateToken, requirePermission('caja_chica.cerrar'
         motivoDiferencia: body.motivoDiferencia,
         usuarioId
       });
+      await auditService.log({
+        usuarioId,
+        inmobiliariaId,
+        accion: 'CERRAR_CAJA',
+        entidad: 'CierreCaja',
+        entidadId: cierre.id,
+        detalle: JSON.stringify({ periodo: body.periodo, cuenta: body.cuenta, cuentaBancariaId: cierre.cuentaBancariaId, moneda: body.moneda, saldoSistema: cierre.saldoSistema, declarado: cierre.saldoDeclarado, version: cierre.version, transition, criterio: 'CUENTA_AL_ULTIMO_DIA_DEL_PERIODO' })
+      }, tx);
+      return cierre;
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-    await auditService.log({
-      usuarioId,
-      inmobiliariaId,
-      accion: 'CERRAR_CAJA',
-      entidad: 'CierreCaja',
-      entidadId: cierre.id,
-      detalle: JSON.stringify({ periodo: body.periodo, cuenta: body.cuenta, cuentaBancariaId: cierre.cuentaBancariaId, moneda: body.moneda, saldoSistema: cierre.saldoSistema, declarado: cierre.saldoDeclarado, version: cierre.version, transition, criterio: 'CUENTA_AL_ULTIMO_DIA_DEL_PERIODO' })
-    });
     invalidatePerformanceCache(inmobiliariaId);
     res.status(201).json(cierre);
   } catch (error: any) {
@@ -355,19 +356,19 @@ router.post('/cierres/:id/reabrir', authenticateToken, requirePermission('caja_c
   }
 
   try {
-    const updated = await prisma.$transaction(
-      tx => reopenCashPeriod(tx, { cierreId, inmobiliariaId, usuarioId, motivo: req.body.motivo }),
-      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }
-    );
-    await auditService.log({
-      usuarioId,
-      inmobiliariaId,
-      accion: 'REABRIR_CAJA',
-      entidad: 'CierreCaja',
-      entidadId: updated.id,
-      severidad: 'WARNING',
-      detalle: JSON.stringify({ motivo: req.body.motivo, version: updated.version })
-    });
+    const updated = await prisma.$transaction(async tx => {
+      const updated = await reopenCashPeriod(tx, { cierreId, inmobiliariaId, usuarioId, motivo: req.body.motivo });
+      await auditService.log({
+        usuarioId,
+        inmobiliariaId,
+        accion: 'REABRIR_CAJA',
+        entidad: 'CierreCaja',
+        entidadId: updated.id,
+        severidad: 'WARNING',
+        detalle: JSON.stringify({ motivo: req.body.motivo, version: updated.version })
+      }, tx);
+      return updated;
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     invalidatePerformanceCache(inmobiliariaId);
     res.json(updated);
   } catch (error: any) {
@@ -522,19 +523,19 @@ router.post('/:id/comprobantes', authenticateToken, requirePermission('caja_chic
             const rutaArchivo = await commitUploadedFile(file, inmobiliariaId);
             if (rutaArchivo) persistedAttachments.push({ rutaArchivo, nombreArchivo: file.originalname.slice(0, 255) });
         }
-        const adjuntos = await prisma.$transaction(tx => Promise.all(
-            persistedAttachments.map(attachment => tx.adjuntoMovimientoCaja.create({
+        const adjuntos = await prisma.$transaction(async tx => {
+            const adjuntos = await Promise.all(persistedAttachments.map(attachment => tx.adjuntoMovimientoCaja.create({
                 data: { ...attachment, movimientoCajaId: movimiento.id, creadoPorId: usuarioId }
-            }))
-        ));
-
-        await auditService.log({
-            usuarioId,
-            inmobiliariaId,
-            accion: 'ADJUNTAR_COMPROBANTES_MOVIMIENTO_CAJA',
-            entidad: 'MovimientoCaja',
-            entidadId: movimiento.id,
-            detalle: `${adjuntos.length} comprobante(s) adjuntado(s) a: ${movimiento.concepto}`
+            })));
+            await auditService.log({
+                usuarioId,
+                inmobiliariaId,
+                accion: 'ADJUNTAR_COMPROBANTES_MOVIMIENTO_CAJA',
+                entidad: 'MovimientoCaja',
+                entidadId: movimiento.id,
+                detalle: `${adjuntos.length} comprobante(s) adjuntado(s) a: ${movimiento.concepto}`
+            }, tx);
+            return adjuntos;
         });
         res.status(201).json({ data: adjuntos });
     } catch (error: any) {

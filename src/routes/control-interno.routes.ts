@@ -1,3 +1,4 @@
+import { submissionOperation } from '../services/financial-operation.service';
 import { isCreditCardMethod, resolvePaymentCard } from '../services/credit-card.service';
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import path from 'path';
@@ -69,19 +70,19 @@ function createMovementControlRouter(ambito: AmbitoMovimientoInterno) {
             next();
         });
     };
-    const attachmentData = async (req: Request, moved: string[]) => {
+    const attachmentData = async (req: Request, moved?: string[]) => {
         const result = [];
         for (const file of (req.files || []) as Express.Multer.File[]) {
             const rutaArchivo = await commitUploadedFile(file, auth(req).inmobiliariaId);
             if (!rutaArchivo) continue;
-            moved.push(rutaArchivo);
+            moved?.push(rutaArchivo);
             result.push({ rutaArchivo, nombreArchivo: path.basename(file.originalname).replace(/[\x00-\x1F]/g, '').slice(0, 255) || 'Comprobante', tipoContenido: file.mimetype, tamano: file.size, creadoPorId: auth(req).id });
         }
         return result;
     };
-    const auditWrite = (req: Request, accion: string, entidadId: number, detalle: string) => auditService.log({
+    const auditWrite = (req: Request, accion: string, entidadId: number, detalle: string, tx?: Prisma.TransactionClient) => auditService.log({
         usuarioId: auth(req).id, inmobiliariaId: auth(req).inmobiliariaId, accion: accion.replace(/_INTERNO$/, `_${config.auditSuffix}`), entidad: config.entity, entidadId, detalle
-    });
+    }, tx);
 
     router.get('/', async (req, res) => {
         const filters = filtersOf(req);
@@ -154,21 +155,33 @@ function createMovementControlRouter(ambito: AmbitoMovimientoInterno) {
         });
     });
 
-    router.post('/', requirePermission(config.permissions.create), cleanupFailedUpload, receiveFiles, validateUploadedFilesContent, validateBody(movimientoInternoSchema), async (req, res) => {
-        const moved: string[] = [];
-        try {
-            const files = await attachmentData(req, moved);
-            const { fecha, monto, categoria, metodoPago, tarjetaId, cuentaPago, observaciones, ...rest } = req.body;
-            const record = await prisma.$transaction(async tx => {
-                const card = await resolvePaymentCard(tx, { inmobiliariaId: auth(req).inmobiliariaId, ambito, metodoPago, tarjetaId });
-                return tx.movimientoInterno.create({
-                    data: { ...rest, ...card, ambito, fecha: parseDateOnly(fecha), monto: new Prisma.Decimal(monto), categoria: categoria || null, metodoPago: isCreditCardMethod(metodoPago) ? 'Tarjeta de crédito' : metodoPago || null, cuentaPago: card.tarjetaId ? null : cuentaPago || null, observaciones: observaciones || null, inmobiliariaId: auth(req).inmobiliariaId, creadoPorId: auth(req).id, adjuntos: { create: files } },
-                    include: internalMovementInclude
-                });
+    // A reload loses local File objects. A positive match needs no re-upload.
+    router.get('/operacion', requirePermission(config.permissions.create), async (req, res) => {
+        const clave = req.get('Idempotency-Key');
+        if (!clave) throw new AppError('Falta el identificador de operación.', { statusCode: 400 });
+        const match = await prisma.operacionFinanciera.findFirst({
+            where: { clave, inmobiliariaId: auth(req).inmobiliariaId, usuarioId: auth(req).id, alcance: 'POST:' + req.baseUrl + '/' },
+            select: { clave: true }
+        });
+        res.set('Cache-Control', 'no-store').json({ registrada: !!match });
+    });
+
+    router.post('/', requirePermission(config.permissions.create), cleanupFailedUpload, receiveFiles, validateUploadedFilesContent, validateBody(movimientoInternoSchema, 'INVALID_INTERNAL_MOVEMENT'), async (req, res) => {
+        const { fecha, monto, categoria, metodoPago, tarjetaId, cuentaPago, observaciones, ...rest } = req.body;
+        const record = await submissionOperation(req as AuthRequest, async tx => {
+            const card = await resolvePaymentCard(tx, { inmobiliariaId: auth(req).inmobiliariaId, ambito, metodoPago, tarjetaId });
+            const files = await attachmentData(req);
+            const created = await tx.movimientoInterno.create({
+                data: { ...rest, ...card, ambito, fecha: parseDateOnly(fecha), monto: new Prisma.Decimal(monto), categoria: categoria || null, metodoPago: isCreditCardMethod(metodoPago) ? 'Tarjeta de crédito' : metodoPago || null, cuentaPago: card.tarjetaId ? null : cuentaPago || null, observaciones: observaciones || null, inmobiliariaId: auth(req).inmobiliariaId, creadoPorId: auth(req).id, adjuntos: { create: files } },
+                include: internalMovementInclude
             });
-            await auditWrite(req, 'CREAR_MOVIMIENTO_INTERNO', record.id, JSON.stringify({ tipo: record.tipo, detalle: record.detalle, monto: record.monto, moneda: record.moneda, cuentaPago: record.cuentaPago, tarjetaId: record.tarjetaId, tarjetaDescripcion: record.tarjetaDescripcion }));
-            res.status(201).json(record);
-        } catch (error) { await Promise.all(moved.map(removeUploadedFile)); throw error; }
+            await auditWrite(req, 'CREAR_MOVIMIENTO_INTERNO', created.id, JSON.stringify({
+                tipo: created.tipo, detalle: created.detalle, monto: created.monto, moneda: created.moneda,
+                cuentaPago: created.cuentaPago, tarjetaId: created.tarjetaId, tarjetaDescripcion: created.tarjetaDescripcion
+            }), tx);
+            return created;
+        }, { requireKey: true });
+        res.status(201).json(record);
     });
 
     router.put('/:id', requirePermission(config.permissions.edit), validateBody(editarMovimientoInternoSchema), async (req, res) => {
@@ -181,9 +194,9 @@ function createMovementControlRouter(ambito: AmbitoMovimientoInterno) {
                 data: { ...rest, ...card, ambito, fecha: parseDateOnly(fecha), monto: new Prisma.Decimal(monto), categoria: categoria || null, metodoPago: isCreditCardMethod(metodoPago) ? 'Tarjeta de crédito' : metodoPago || null, ...(card.tarjetaId ? { cuentaPago: null } : cuentaPago === undefined ? {} : { cuentaPago: cuentaPago || null }), observaciones: observaciones || null, actualizadoPorId: auth(req).id, version: { increment: 1 } }
             });
             if (claimed.count !== 1) throw claimError();
+            await auditWrite(req, 'EDITAR_MOVIMIENTO_INTERNO', original.id, JSON.stringify({ anterior: original, nuevo: { ...req.body, version: original.version + 1 } }), tx);
             return tx.movimientoInterno.findUniqueOrThrow({ where: { id: original.id }, include: internalMovementInclude });
         });
-        await auditWrite(req, 'EDITAR_MOVIMIENTO_INTERNO', original.id, JSON.stringify({ anterior: original, nuevo: { ...req.body, version: updated.version } }));
         res.json(updated);
     });
 
@@ -197,9 +210,9 @@ function createMovementControlRouter(ambito: AmbitoMovimientoInterno) {
                 const claimed = await tx.movimientoInterno.updateMany({ where: { id: original.id, inmobiliariaId: auth(req).inmobiliariaId, ambito, version: req.body.version, anuladoEn: null }, data: { version: { increment: 1 }, actualizadoPorId: auth(req).id } });
                 if (claimed.count !== 1) throw claimError();
                 await tx.adjuntoMovimientoInterno.createMany({ data: files.map(file => ({ ...file, movimientoInternoId: original.id })) });
+                await auditWrite(req, 'ADJUNTAR_COMPROBANTE_INTERNO', original.id, files.map(file => file.nombreArchivo).join(', '), tx);
                 return tx.movimientoInterno.findUniqueOrThrow({ where: { id: original.id }, include: internalMovementInclude });
             });
-            await auditWrite(req, 'ADJUNTAR_COMPROBANTE_INTERNO', original.id, files.map(file => file.nombreArchivo).join(', '));
             res.status(201).json(updated);
         } catch (error) { await Promise.all(moved.map(removeUploadedFile)); throw error; }
     });
@@ -212,9 +225,9 @@ function createMovementControlRouter(ambito: AmbitoMovimientoInterno) {
                 data: { anuladoEn: new Date(), anuladoPorId: auth(req).id, motivoAnulacion: req.body.motivo, version: { increment: 1 } }
             });
             if (claimed.count !== 1) throw claimError();
+            await auditWrite(req, 'ANULAR_MOVIMIENTO_INTERNO', original.id, req.body.motivo, tx);
             return tx.movimientoInterno.findUniqueOrThrow({ where: { id: original.id }, include: internalMovementInclude });
         });
-        await auditWrite(req, 'ANULAR_MOVIMIENTO_INTERNO', original.id, req.body.motivo);
         res.json(updated);
     });
     return router;

@@ -11,7 +11,7 @@ import { cached } from '../services/performance-cache.service';
 import { getMonthlyLiquidationPreparation, pagePreparation } from '../services/liquidation-preparation.service';
 import { getVoucherSummary, readLiquidationVoucherSnapshot, restoreVoucherSnapshotCurrencies } from '../services/liquidation-voucher.service';
 import { buildOwnerPaymentHistory } from '../services/owner-payment-history.service';
-import { getAgencyAdvanceExposure, getOwnerPaymentSettlement, getTenantSettlement } from '../services/tenant-credit.service';
+import { issuedCreditAmounts, getAgencyAdvanceExposure, getOwnerPaymentSettlement, getTenantSettlement } from '../services/tenant-credit.service';
 import { getOutstandingOwnerAdvances } from '../services/owner-advance.service';
 import { getLiquidationCurrencySummaries, getTenantCollectionStateByCurrency, getOwnerPaymentStateByCurrency, findLiquidationFinancialMatches } from '../services/liquidation-currency.service';
 import { getContractInternalNote, INTERNAL_CONTRACT_NOTE_ACTIONS } from '../services/contract-internal-note.service';
@@ -94,6 +94,7 @@ router.get('/', requirePermission('liquidaciones.ver'), withPagination(50), asyn
                         }
                     },
                     pagos: { where: { anuladoEn: null } },
+                    creditosInquilinoOrigen: issuedCreditAmounts,
                     aplicacionesCredito: true,
                     movimientos: { select: { tipo: true, monto: true, moneda: true, esParaInmobiliaria: true } },
                     pagosPropietario: { where: { anuladoEn: null }, select: { monto: true, moneda: true } }
@@ -270,6 +271,7 @@ router.get('/contrato/:contratoId/periodos', requirePermission('liquidaciones.ve
             liquidaciones: {
                 include: {
                     pagos: { where: { anuladoEn: null }, select: { monto: true, moneda: true, fechaPago: true, metodoPago: true, observaciones: true, comprobante: true, movimientoCaja: { select: { tarjetaDescripcion: true } } } },
+                    creditosInquilinoOrigen: issuedCreditAmounts,
                     aplicacionesCredito: { select: { monto: true } },
                     pagosPropietario: { where: { anuladoEn: null }, select: { monto: true, moneda: true, fechaPago: true, metodoPago: true, observaciones: true, comprobante: true, movimientoCaja: { select: { tarjetaDescripcion: true } } } },
                     movimientos: { select: { concepto: true, observaciones: true, tipo: true, monto: true, moneda: true, esParaInmobiliaria: true } },
@@ -400,6 +402,7 @@ router.get('/:id', requirePermission('liquidaciones.ver'), withPagination(10, {
                     },
                     orderBy: { fechaCreacion: 'desc' }
                 },
+                creditosInquilinoOrigen: issuedCreditAmounts,
                 aplicacionesCredito: {
                     include: {
                         creditoInquilino: {
@@ -470,7 +473,7 @@ router.get('/:id', requirePermission('liquidaciones.ver'), withPagination(10, {
                 saldoInquilino: tenantSettlement.saldo.toNumber(),
                 pagadoPropietario: ownerSettlement.pagado.toNumber(),
                 saldoPropietario: ownerSettlement.saldo.toNumber(),
-                capitalPropioExpuesto: getAgencyAdvanceExposure({ moneda: liquidacion.moneda, pagos: liquidacion.pagos, pagosPropietario: pagosPropietario.filter(payment => !payment.anuladoEn) }).toNumber()
+                capitalPropioExpuesto: getAgencyAdvanceExposure({ moneda: liquidacion.moneda, pagos: liquidacion.pagos, creditosInquilinoOrigen: liquidacion.creditosInquilinoOrigen, pagosPropietario: pagosPropietario.filter(payment => !payment.anuladoEn) }).toNumber()
             },
             auditLogs: auditLogs.data,
             auditMeta: auditLogs.meta

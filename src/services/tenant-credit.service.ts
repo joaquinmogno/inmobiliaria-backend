@@ -8,14 +8,27 @@ export const sumAmounts = (rows: Amount[] = [], moneda?: string) =>
         .filter(row => !row.anuladoEn && (!moneda || !row.moneda || row.moneda === moneda))
         .reduce((total, row) => total.plus(row.monto), new Decimal(0));
 
+export type IssuedCredit = { montoOriginal: Decimal | number | string; moneda: string };
+export const issuedCreditAmounts = { select: { montoOriginal: true, moneda: true } } as const;
+
+// A refund, a balance carried forward and a credit already applied elsewhere
+// all withdraw the original amount from this liquidation's available cash.
+export const issuedCreditTotal = (credits: IssuedCredit[] = [], moneda?: string) =>
+    credits.filter(credit => !moneda || credit.moneda === moneda)
+        .reduce((total, credit) => total.plus(credit.montoOriginal), new Decimal(0));
+
+export const availableTenantCash = (payments: Amount[] = [], credits: IssuedCredit[] = [], moneda?: string) =>
+    Decimal.max(0, sumAmounts(payments, moneda).minus(issuedCreditTotal(credits, moneda)));
+
 export const getTenantSettlement = (liquidacion: {
     netoACobrar: Decimal | number | string;
     montoAlquilerAnticipado?: Decimal | number | string;
     moneda?: string;
     pagos?: Amount[];
+    creditosInquilinoOrigen?: IssuedCredit[];
     aplicacionesCredito?: Amount[];
 }) => {
-    const pagos = sumAmounts(liquidacion.pagos, liquidacion.moneda);
+    const pagos = availableTenantCash(liquidacion.pagos, liquidacion.creditosInquilinoOrigen, liquidacion.moneda);
     const creditosAplicados = sumAmounts(liquidacion.aplicacionesCredito);
     const totalAplicado = pagos.plus(creditosAplicados).plus(liquidacion.montoAlquilerAnticipado || 0);
     const saldo = Decimal.max(new Decimal(0), new Decimal(liquidacion.netoACobrar).minus(totalAplicado));
@@ -27,6 +40,7 @@ export const getTenantCollectionState = (liquidacion: {
     netoACobrar: Decimal | number | string;
     montoAlquilerAnticipado?: Decimal | number | string;
     pagos?: Amount[];
+    creditosInquilinoOrigen?: IssuedCredit[];
     aplicacionesCredito?: Amount[];
 }): EstadoCobroInquilino => {
     const totalDocumentado = new Decimal(liquidacion.netoACobrar);
@@ -114,9 +128,10 @@ export async function getActiveOwnerPaymentSettlement(
 export const getAgencyAdvanceExposure = (liquidacion: {
     moneda?: string;
     pagos?: Amount[];
+    creditosInquilinoOrigen?: IssuedCredit[];
     pagosPropietario?: Amount[];
 }) => {
-    const cobradoInquilino = sumAmounts(liquidacion.pagos, liquidacion.moneda);
+    const cobradoInquilino = availableTenantCash(liquidacion.pagos, liquidacion.creditosInquilinoOrigen, liquidacion.moneda);
     const entregadoPropietario = sumAmounts(liquidacion.pagosPropietario, liquidacion.moneda);
     return Decimal.max(new Decimal(0), entregadoPropietario.minus(cobradoInquilino));
 };

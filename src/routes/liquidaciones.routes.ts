@@ -89,14 +89,17 @@ router.post('/preparacion/descartar', requirePermission('liquidaciones.crear'), 
     const existing = await prisma.liquidacion.findUnique({ where: { contratoId_periodo: { contratoId, periodo: period } }, select: { id: true } });
     if (existing) return res.status(409).json({ message: 'La liquidación ya fue generada y no puede omitirse', code: 'LIQUIDATION_ALREADY_EXISTS' });
 
-    const decision = await prisma.decisionLiquidacionMensual.upsert({
-        where: { contratoId_periodo: { contratoId, periodo: period } },
-        update: { motivo: req.body.motivo, usuarioId, fechaCreacion: new Date() },
-        create: { contratoId, periodo: period, motivo: req.body.motivo, usuarioId, inmobiliariaId }
-    });
-    await auditService.log({
-        usuarioId, inmobiliariaId, accion: 'OMITIR_LIQUIDACION_PERIODO', entidad: 'Contrato', entidadId: contratoId,
-        detalle: `Período ${req.body.periodo}. Motivo: ${req.body.motivo}`, severidad: 'WARNING'
+    const decision = await prisma.$transaction(async tx => {
+        const decision = await tx.decisionLiquidacionMensual.upsert({
+            where: { contratoId_periodo: { contratoId, periodo: period } },
+            update: { motivo: req.body.motivo, usuarioId, fechaCreacion: new Date() },
+            create: { contratoId, periodo: period, motivo: req.body.motivo, usuarioId, inmobiliariaId }
+        });
+        await auditService.log({
+            usuarioId, inmobiliariaId, accion: 'OMITIR_LIQUIDACION_PERIODO', entidad: 'Contrato', entidadId: contratoId,
+            detalle: `Período ${req.body.periodo}. Motivo: ${req.body.motivo}`, severidad: 'WARNING'
+        }, tx);
+        return decision;
     });
     invalidatePerformanceCache(inmobiliariaId);
     res.json(decision);
@@ -106,12 +109,16 @@ router.post('/preparacion/reabrir', requirePermission('liquidaciones.crear'), va
     const { inmobiliariaId, id: usuarioId } = (req as AuthRequest).user!;
     const contratoId = Number(req.body.contratoId);
     const period = parseDateOnly(req.body.periodo);
-    const deleted = await prisma.decisionLiquidacionMensual.deleteMany({ where: { contratoId, periodo: period, inmobiliariaId } });
-    if (!deleted.count) return res.status(404).json({ message: 'No existe una omisión para reabrir' });
-    await auditService.log({
-        usuarioId, inmobiliariaId, accion: 'REABRIR_LIQUIDACION_PERIODO', entidad: 'Contrato', entidadId: contratoId,
-        detalle: `Período ${req.body.periodo}`
+    const deleted = await prisma.$transaction(async tx => {
+        const deleted = await tx.decisionLiquidacionMensual.deleteMany({ where: { contratoId, periodo: period, inmobiliariaId } });
+        if (!deleted.count) return deleted;
+        await auditService.log({
+            usuarioId, inmobiliariaId, accion: 'REABRIR_LIQUIDACION_PERIODO', entidad: 'Contrato', entidadId: contratoId,
+            detalle: `Período ${req.body.periodo}`
+        }, tx);
+        return deleted;
     });
+    if (!deleted.count) return res.status(404).json({ message: 'No existe una omisión para reabrir' });
     invalidatePerformanceCache(inmobiliariaId);
     res.json({ message: 'El contrato volvió a la preparación mensual' });
 });
@@ -273,7 +280,16 @@ router.post('/', requirePermission('liquidaciones.crear'), validateBody(liquidac
                 });
             }
 
-            return recalculateLiquidationTotals(liquidacion.id, tx);
+            const actualizada = await recalculateLiquidationTotals(liquidacion.id, tx);
+            await auditService.log({
+                usuarioId: (req as AuthRequest).user!.id,
+                inmobiliariaId,
+                accion: 'CREAR_LIQUIDACION',
+                entidad: 'Liquidacion',
+                entidadId: actualizada.id,
+                detalle: `Liquidación creada para contrato ${contratoId}, periodo ${periodo}`
+            }, tx);
+            return actualizada;
         }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
         let actualizada;
@@ -286,16 +302,6 @@ router.post('/', requirePermission('liquidaciones.crear'), validateBody(liquidac
                 throw error;
             }
         }
-        
-        await auditService.log({
-            usuarioId: (req as AuthRequest).user!.id,
-            inmobiliariaId,
-            accion: 'CREAR_LIQUIDACION',
-            entidad: 'Liquidacion',
-            entidadId: actualizada.id,
-            detalle: `Liquidación creada para contrato ${contratoId}, periodo ${periodo}`
-        });
-
         invalidatePerformanceCache(inmobiliariaId);
         res.status(201).json(actualizada);
     } catch (error: any) {
@@ -356,18 +362,17 @@ router.post('/:id/movimientos', requirePermission('liquidaciones.editar'), valid
                     liquidacionId: Number(id)
                 }
             });
-            return recalculateLiquidationTotals(Number(id), tx);
+            const actualizada = await recalculateLiquidationTotals(Number(id), tx);
+            await auditService.log({
+                usuarioId: (req as AuthRequest).user!.id,
+                inmobiliariaId,
+                accion: 'AGREGAR_MOVIMIENTO',
+                entidad: 'Liquidacion',
+                entidadId: Number(id),
+                detalle: `${tipo}: ${concepto} por ${formatCurrency(monto, moneda || liquidacion.moneda)}`
+            }, tx);
+            return actualizada;
         });
-        
-        await auditService.log({
-            usuarioId: (req as AuthRequest).user!.id,
-            inmobiliariaId,
-            accion: 'AGREGAR_MOVIMIENTO',
-            entidad: 'Liquidacion',
-            entidadId: Number(id),
-            detalle: `${tipo}: ${concepto} por ${formatCurrency(monto, moneda || liquidacion.moneda)}`
-        });
-
         invalidatePerformanceCache(inmobiliariaId);
         res.status(201).json(actualizada);
     } catch (error: any) {
@@ -413,18 +418,17 @@ router.delete('/movimientos/:movimientoId', requirePermission('liquidaciones.edi
                 throw Object.assign(new Error('La liquidación cambió mientras estabas trabajando. Actualizá la pantalla'), { statusCode: 409, code: 'LIQUIDATION_CHANGED' });
             }
             await tx.movimiento.delete({ where: { id: Number(movimientoId) } });
-            return recalculateLiquidationTotals(movimiento.liquidacionId, tx);
+            const actualizada = await recalculateLiquidationTotals(movimiento.liquidacionId, tx);
+            await auditService.log({
+                usuarioId: (req as AuthRequest).user!.id,
+                inmobiliariaId,
+                accion: 'ELIMINAR_MOVIMIENTO',
+                entidad: 'Liquidacion',
+                entidadId: movimiento.liquidacionId,
+                detalle: `${movimiento.tipo}: ${movimiento.concepto} por monto ${movimiento.monto}`
+            }, tx);
+            return actualizada;
         });
-
-        await auditService.log({
-            usuarioId: (req as AuthRequest).user!.id,
-            inmobiliariaId,
-            accion: 'ELIMINAR_MOVIMIENTO',
-            entidad: 'Liquidacion',
-            entidadId: movimiento.liquidacionId,
-            detalle: `${movimiento.tipo}: ${movimiento.concepto} por monto ${movimiento.monto}`
-        });
-
         invalidatePerformanceCache(inmobiliariaId);
         res.json(actualizada);
     } catch (error: any) {
@@ -670,22 +674,21 @@ router.patch('/:id/honorarios', requirePermission('liquidaciones.editar'), valid
             if (claimed.count !== 1) {
                 throw Object.assign(new Error('La liquidación cambió mientras estabas trabajando. Actualizá la pantalla'), { statusCode: 409, code: 'LIQUIDATION_CHANGED' });
             }
-            return recalculateLiquidationTotals(Number(id), tx);
+            const actualizada = await recalculateLiquidationTotals(Number(id), tx);
+            await auditService.log({
+                usuarioId: (req as AuthRequest).user!.id,
+                inmobiliariaId,
+                accion: 'ACTUALIZAR_HONORARIOS_LIQUIDACION',
+                entidad: 'Liquidacion',
+                entidadId: Number(id),
+                detalle: JSON.stringify({
+                    montoHonorarios: { anterior: liquidacion.montoHonorarios.toString(), nuevo: actualizada.montoHonorarios.toString() },
+                    porcentajeHonorarios: { anterior: liquidacion.porcentajeHonorarios?.toString() || null, nuevo: porcentajeHonorarios },
+                    motivo
+                })
+            }, tx);
+            return actualizada;
         });
-
-        await auditService.log({
-            usuarioId: (req as AuthRequest).user!.id,
-            inmobiliariaId,
-            accion: 'ACTUALIZAR_HONORARIOS_LIQUIDACION',
-            entidad: 'Liquidacion',
-            entidadId: Number(id),
-            detalle: JSON.stringify({
-                montoHonorarios: { anterior: liquidacion.montoHonorarios.toString(), nuevo: actualizada.montoHonorarios.toString() },
-                porcentajeHonorarios: { anterior: liquidacion.porcentajeHonorarios?.toString() || null, nuevo: porcentajeHonorarios },
-                motivo
-            })
-        });
-
         invalidatePerformanceCache(inmobiliariaId);
         res.json(actualizada);
     } catch (error: any) {
@@ -712,21 +715,21 @@ router.delete('/:id', requirePermission('liquidaciones.eliminar'), async (req, r
             return res.status(400).json({ message: 'Solo se pueden eliminar liquidaciones en borrador' });
         }
 
-        const deleted = await prisma.liquidacion.deleteMany({
-            where: { id: Number(id), inmobiliariaId, estado: EstadoLiquidacion.BORRADOR }
+        await prisma.$transaction(async tx => {
+            const deleted = await tx.liquidacion.deleteMany({
+                where: { id: Number(id), inmobiliariaId, estado: EstadoLiquidacion.BORRADOR }
+            });
+            if (deleted.count !== 1) {
+                throw Object.assign(new Error('La liquidación cambió mientras estabas trabajando y ya no puede eliminarse'), { statusCode: 409, code: 'LIQUIDATION_CHANGED' });
+            }
+            await auditService.log({
+                usuarioId: (req as AuthRequest).user!.id,
+                inmobiliariaId,
+                accion: 'ELIMINAR_LIQUIDACION',
+                entidad: 'Liquidacion',
+                entidadId: Number(id)
+            }, tx);
         });
-        if (deleted.count !== 1) {
-            throw Object.assign(new Error('La liquidación cambió mientras estabas trabajando y ya no puede eliminarse'), { statusCode: 409, code: 'LIQUIDATION_CHANGED' });
-        }
-
-        await auditService.log({
-            usuarioId: (req as AuthRequest).user!.id,
-            inmobiliariaId,
-            accion: 'ELIMINAR_LIQUIDACION',
-            entidad: 'Liquidacion',
-            entidadId: Number(id)
-        });
-
         invalidatePerformanceCache(inmobiliariaId);
         res.json({ message: 'Liquidación eliminada' });
     } catch (error: any) {

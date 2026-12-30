@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { AppError } from '../errors/app-error';
 import { getContractOutstandingObligations } from './contract-financial-integrity.service';
-import { getOwnerPaymentSettlement, getTenantSettlement } from './tenant-credit.service';
+import { issuedCreditAmounts, getOwnerPaymentSettlement, getTenantSettlement } from './tenant-credit.service';
 import type { ContractRescissionInput, KeyDeliveryInput } from '../validation/contratos.schemas';
 import { createHash } from 'crypto';
 
@@ -16,7 +16,7 @@ export async function getRescissionContext(tx: Tx, contractId: number, inmobilia
             propietarios: { include: { persona: true }, orderBy: { esPrincipal: 'desc' } },
             liquidaciones: {
                 orderBy: { periodo: 'desc' },
-                include: { pagos: { where: { anuladoEn: null }, orderBy: { fechaPago: 'asc' } }, aplicacionesCredito: true, pagosPropietario: { where: { anuladoEn: null }, orderBy: { fechaPago: 'asc' } } }
+                include: { pagos: { where: { anuladoEn: null }, orderBy: { fechaPago: 'asc' } }, aplicacionesCredito: true, creditosInquilinoOrigen: issuedCreditAmounts, pagosPropietario: { where: { anuladoEn: null }, orderBy: { fechaPago: 'asc' } } }
             },
             actasRescision: { select: { id: true, version: true, fechaEmision: true, motivoRevision: true }, orderBy: { version: 'desc' } },
             actasEntregaLlaves: { select: { id: true, version: true, fechaEmision: true, datos: true }, orderBy: { version: 'desc' } },

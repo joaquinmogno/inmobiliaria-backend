@@ -1,7 +1,8 @@
 import { resolvePaymentCard } from '../services/credit-card.service';
 import { Router } from 'express';
 import { invalidatePerformanceCache } from '../services/performance-cache.service';
-import { prisma } from '../prisma';
+import { financialError, financialOperation } from '../services/financial-operation.service';
+import { getTenantCollectionStateByCurrency, getOwnerPaymentStateByCurrency, liquidationCurrencyRelations } from '../services/liquidation-currency.service';
 import { AuthRequest, requireRecentAuthentication } from '../middlewares/auth.middleware';
 import { Decimal } from '@prisma/client/runtime/library';
 import { DestinoCreditoInquilino, EstadoCreditoInquilino, EstadoLiquidacion, Prisma } from '@prisma/client';
@@ -12,7 +13,7 @@ import { formatCurrency } from '../utils/currency';
 import { argentinaTodayAsDate, assertOperationalDateIsNotFuture, parseDateOnly } from '../utils/argentina-date';
 import { ajusteLiquidacionSchema, aplicarCreditoInquilinoSchema } from '../validation/liquidaciones.schemas';
 import { assertCashPeriodOpen } from '../services/cash-closing.service';
-import { getOwnerPaymentSettlement, getOwnerPaymentState, getTenantCollectionState, getTenantSettlement } from '../services/tenant-credit.service';
+import { issuedCreditAmounts, getOwnerPaymentSettlement, getTenantSettlement } from '../services/tenant-credit.service';
 import { syncInstallmentsForLiquidationSettlement } from '../services/installment-plan-lifecycle.service';
 import { createLiquidationVoucherSnapshot } from '../services/liquidation-voucher.service';
 import { calculateLiquidationAdjustment } from '../services/liquidation-adjustment.service';
@@ -43,7 +44,7 @@ const applyTenantCredit = async ({
         throw Object.assign(new Error('El saldo a favor debe aplicarse a otra liquidación'), { statusCode: 409, code: 'TENANT_CREDIT_SAME_LIQUIDATION' });
     }
 
-    const target = await tx.liquidacion.findFirst({
+    const destination = await tx.liquidacion.findFirst({
         where: {
             id: liquidacionDestinoId,
             inmobiliariaId,
@@ -51,11 +52,12 @@ const applyTenantCredit = async ({
             moneda: credit.moneda,
             estado: EstadoLiquidacion.CONFIRMADA
         },
-        include: { pagos: { where: { anuladoEn: null } }, aplicacionesCredito: true }
+        include: { pagos: { where: { anuladoEn: null } }, aplicacionesCredito: true, creditosInquilinoOrigen: issuedCreditAmounts, movimientos: liquidationCurrencyRelations.movimientos }
     });
-    if (!target) throw Object.assign(new Error('La liquidación destino no corresponde al mismo contrato, moneda o estado'), { statusCode: 409, code: 'TENANT_CREDIT_INVALID_TARGET' });
+    if (!destination) throw Object.assign(new Error('La liquidación destino no corresponde al mismo contrato, moneda o estado'), { statusCode: 409, code: 'TENANT_CREDIT_INVALID_TARGET' });
 
-    const { saldo: saldoDestino } = getTenantSettlement(target);
+    const { movimientos, creditosInquilinoOrigen, ...target } = destination;
+    const { saldo: saldoDestino } = getTenantSettlement(destination);
     if (saldoDestino.lessThanOrEqualTo(0)) throw Object.assign(new Error('La liquidación destino no tiene saldo pendiente'), { statusCode: 409, code: 'TENANT_CREDIT_TARGET_WITHOUT_DEBT' });
     if (montoSolicitado.greaterThan(credit.saldoPendiente) || montoSolicitado.greaterThan(saldoDestino)) {
         throw Object.assign(new Error(`El importe supera el saldo a favor o la deuda de destino (${formatCurrency(Decimal.min(credit.saldoPendiente, saldoDestino).toString(), credit.moneda)})`), { statusCode: 409, code: 'TENANT_CREDIT_AMOUNT_EXCEEDS_BALANCE' });
@@ -75,8 +77,8 @@ const applyTenantCredit = async ({
     await tx.liquidacion.update({
         where: { id: target.id },
         data: {
-            estadoCobroInquilino: getTenantCollectionState({
-                ...target,
+            estadoCobroInquilino: getTenantCollectionStateByCurrency({
+                ...target, movimientos, creditosInquilinoOrigen,
                 aplicacionesCredito: [...target.aplicacionesCredito, application]
             }),
             version: { increment: 1 }
@@ -130,7 +132,7 @@ const releaseCreditApplicationsForCorrection = async ({
 // Nota de crédito/débito: conserva el documento de ajuste y, si el inquilino
 // ya había pagado de más, liquida ese excedente como devolución, saldo a favor
 // o compensación contra otra liquidación. Nunca se duplica la deuda.
-router.post('/:id/ajustes', requirePermission('liquidaciones.ajustar'), requireRecentAuthentication, validateBody(ajusteLiquidacionSchema), async (req, res) => {
+router.post('/:id/ajustes', requirePermission('liquidaciones.ajustar'), requireRecentAuthentication, validateBody(ajusteLiquidacionSchema, 'INVALID_ADJUSTMENT'), async (req, res) => {
     const liquidacionId = Number(req.params.id);
     const { inmobiliariaId, id: usuarioId } = (req as AuthRequest).user!;
     const {
@@ -138,17 +140,22 @@ router.post('/:id/ajustes', requirePermission('liquidaciones.ajustar'), requireR
         destinoCredito, liquidacionDestinoId, fechaDevolucion, metodoDevolucion, tarjetaIdDevolucion, cuentaBancariaIdDevolucion, observacionesDevolucion
     } = req.body;
     try {
-        const result = await prisma.$transaction(async tx => {
+        const result = await financialOperation(req as AuthRequest, async tx => {
             const liquidation = await tx.liquidacion.findFirst({
                 where: { id: liquidacionId, inmobiliariaId },
                 include: {
-                    pagos: { where: { anuladoEn: null }, select: { monto: true } },
+                    pagos: { where: { anuladoEn: null }, select: { monto: true, moneda: true } },
                     aplicacionesCredito: true,
-                    pagosPropietario: { where: { anuladoEn: null }, select: { monto: true } }
+                    creditosInquilinoOrigen: issuedCreditAmounts,
+                    pagosPropietario: { where: { anuladoEn: null }, select: { monto: true, moneda: true } }
                 }
             });
             if (!liquidation) throw Object.assign(new Error('Liquidación no encontrada'), { statusCode: 404, code: 'LIQUIDATION_NOT_FOUND' });
             if (liquidation.estado !== EstadoLiquidacion.CONFIRMADA) throw Object.assign(new Error('Sólo una liquidación confirmada admite ajustes'), { statusCode: 409, code: 'LIQUIDATION_NOT_CONFIRMED' });
+
+            if (req.body.expectedVersion !== undefined && req.body.expectedVersion !== liquidation.version) {
+                throw Object.assign(new Error('La liquidación cambió. Revisá los saldos actualizados antes de emitir el ajuste.'), { statusCode: 409, code: 'LIQUIDATION_CHANGED' });
+            }
 
             const adjustmentAmounts = calculateLiquidationAdjustment({
                 tipo,
@@ -166,6 +173,9 @@ router.post('/:id/ajustes', requirePermission('liquidaciones.ajustar'), requireR
             if (correctedTenant.lessThan(liquidation.montoAlquilerAnticipado || 0)) throw Object.assign(new Error('La corrección no puede reducir el alquiler cubierto por un anticipo recibido por el propietario. Revisá el anticipo antes de continuar.'), { statusCode: 409, code: 'ADJUSTMENT_BELOW_PREPAID_RENT' });
             const correctedOwner = new Decimal(liquidation.montoPropietario.toString()).plus(impactoPropietario);
             if (correctedTenant.lessThan(0) || (!Number(liquidation.montoAlquilerAnticipado) && correctedOwner.lessThan(0))) throw Object.assign(new Error('El ajuste dejaría un importe negativo'), { statusCode: 409, code: 'NEGATIVE_ADJUSTED_TOTAL' });
+            if (correctedTenant.greaterThan('99999999.99') || correctedOwner.abs().greaterThan('99999999.99')) {
+                throw Object.assign(new Error('El total ajustado supera el máximo de 99.999.999,99.'), { statusCode: 409, code: 'ADJUSTED_TOTAL_OUT_OF_RANGE' });
+            }
             const { pagado: ownerAlreadyPaid } = getOwnerPaymentSettlement(liquidation);
             const correctedOwnerSettlement = getOwnerPaymentSettlement({ ...liquidation, montoPropietario: correctedOwner, pagosPropietario: [], cobradoPropietarioARS: 0, cobradoPropietarioUSD: 0 });
             const ownerCollected = liquidation.moneda === 'ARS' ? liquidation.cobradoPropietarioARS : liquidation.cobradoPropietarioUSD;
@@ -282,58 +292,57 @@ router.post('/:id/ajustes', requirePermission('liquidaciones.ajustar'), requireR
 
             const currentSource = await tx.liquidacion.findUniqueOrThrow({
                 where: { id: liquidacionId },
-                include: { pagos: { where: { anuladoEn: null } }, aplicacionesCredito: true, pagosPropietario: { where: { anuladoEn: null }, select: { monto: true } } }
+                include: liquidationCurrencyRelations
             });
             const updated = await tx.liquidacion.update({
                 where: { id: liquidacionId },
                 data: {
                     netoACobrar: correctedTenant,
                     montoPropietario: correctedOwner,
-                    estadoCobroInquilino: getTenantCollectionState({ ...currentSource, netoACobrar: correctedTenant }),
-                    estadoPagoPropietario: getOwnerPaymentState({ ...currentSource, montoPropietario: correctedOwner }),
+                    estadoCobroInquilino: getTenantCollectionStateByCurrency({ ...currentSource, netoACobrar: correctedTenant }),
+                    estadoPagoPropietario: getOwnerPaymentStateByCurrency({ ...currentSource, montoPropietario: correctedOwner }),
                     version: { increment: 1 }
                 }
             });
             await syncInstallmentsForLiquidationSettlement({ tx, liquidacionId, usuarioId });
             const comprobante = await createLiquidationVoucherSnapshot({ tx, liquidacionId, inmobiliariaId, usuarioId, evento: 'AJUSTE' });
+            await auditService.log({
+                usuarioId, inmobiliariaId, accion: 'AJUSTAR_LIQUIDACION', entidad: 'Liquidacion', entidadId: liquidacionId, severidad: 'WARNING',
+                detalle: JSON.stringify({ ajusteId: adjustment.id, moneda: liquidation.moneda, tipo, concepto, motivo, montoInquilino, montoPropietario, destinoCredito, liquidacionDestinoId })
+            }, tx);
             return { adjustment, creditoInquilino, compensacion, liquidacion: updated, comprobante };
-        }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-        await auditService.log({
-            usuarioId, inmobiliariaId, accion: 'AJUSTAR_LIQUIDACION', entidad: 'Liquidacion', entidadId: liquidacionId, severidad: 'WARNING',
-            detalle: JSON.stringify({ tipo, concepto, motivo, montoInquilino, montoPropietario, destinoCredito, liquidacionDestinoId })
         });
         invalidatePerformanceCache(inmobiliariaId);
         res.status(201).json(result);
-    } catch (error: any) { res.status(error.statusCode || 400).json({ message: error.message || 'No se pudo emitir el ajuste', code: error.code }); }
+    } catch (error) {
+        const failure = financialError(error);
+        res.status(failure.statusCode).json({ message: failure.message, code: failure.code });
+    }
 });
 
 // Aplica un saldo a favor ya emitido a una liquidación pendiente del mismo
 // contrato y moneda. No genera caja: compensa una deuda con dinero recibido antes.
-router.post('/creditos-inquilino/:id/aplicar', requirePermission('liquidaciones.ajustar'), requireRecentAuthentication, validateBody(aplicarCreditoInquilinoSchema), async (req, res) => {
+router.post('/creditos-inquilino/:id/aplicar', requirePermission('liquidaciones.ajustar'), requireRecentAuthentication, validateBody(aplicarCreditoInquilinoSchema, 'INVALID_CREDIT_APPLICATION'), async (req, res) => {
     const creditId = Number(req.params.id);
     const { liquidacionDestinoId, monto } = req.body;
     const { inmobiliariaId, id: usuarioId } = (req as AuthRequest).user!;
     if (!Number.isInteger(creditId) || creditId <= 0) return res.status(400).json({ message: 'Saldo a favor inválido' });
     try {
-        const result = await prisma.$transaction(
-            tx => applyTenantCredit({
-                tx,
-                creditId,
-                liquidacionDestinoId,
-                montoSolicitado: new Decimal(monto),
-                inmobiliariaId,
-                usuarioId
-            }),
-            { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }
-        );
-        await auditService.log({
-            usuarioId, inmobiliariaId, accion: 'APLICAR_SALDO_A_FAVOR', entidad: 'CreditoInquilino', entidadId: creditId,
-            detalle: `Crédito aplicado a liquidación #${liquidacionDestinoId} por ${formatCurrency(monto, result.target.moneda)}`
+        const result = await financialOperation(req as AuthRequest, async tx => {
+            const applied = await applyTenantCredit({
+                tx, creditId, liquidacionDestinoId, montoSolicitado: new Decimal(monto), inmobiliariaId, usuarioId
+            });
+            await auditService.log({
+                usuarioId, inmobiliariaId, accion: 'APLICAR_SALDO_A_FAVOR', entidad: 'CreditoInquilino', entidadId: creditId,
+                detalle: `Crédito aplicado a liquidación #${liquidacionDestinoId} por ${formatCurrency(monto, applied.target.moneda)}`
+            }, tx);
+            return applied;
         });
         invalidatePerformanceCache(inmobiliariaId);
         res.status(201).json(result);
-    } catch (error: any) {
-        res.status(error.statusCode || 400).json({ message: error.message || 'No se pudo aplicar el saldo a favor', code: error.code });
+    } catch (error) {
+        const failure = financialError(error);
+        res.status(failure.statusCode).json({ message: failure.message, code: failure.code });
     }
 });
 

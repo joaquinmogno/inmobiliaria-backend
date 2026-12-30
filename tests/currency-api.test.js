@@ -96,7 +96,7 @@ function resetState() {
 function installPrismaMocks() {
   prisma.$executeRaw = async () => 0;
   prisma.anticipoAlquiler = { findFirst: async () => null };
-  prisma.operacionFinanciera = { findUnique: async () => null, create: async ({ data }) => data };
+  prisma.operacionFinanciera = { findUnique: async () => null, create: async ({ data }) => data, update: async ({ data }) => data };
   prisma.$queryRaw = async () => [];
   const allPermissions = permissionsService.MODULE_PERMISSIONS.map((clave) => ({ permiso: { clave } }));
   prisma.rolPermiso = { findMany: async () => allPermissions };
@@ -672,9 +672,9 @@ test('API cash movements: stores supporting documents on creation and afterwards
       uploadedPaths.push(createdCajaAttachments[0].rutaArchivo);
     });
 
-    uploadedPaths.forEach(relativePath => assert.equal(fs.existsSync(path.resolve(__dirname, '../uploads', relativePath)), true));
+    uploadedPaths.forEach(relativePath => assert.equal(fs.existsSync(path.resolve(process.env.UPLOAD_DIR || path.join(__dirname, '../uploads'), relativePath)), true));
   } finally {
-    uploadedPaths.forEach(relativePath => fs.rmSync(path.resolve(__dirname, '../uploads', relativePath), { force: true }));
+    uploadedPaths.forEach(relativePath => fs.rmSync(path.resolve(process.env.UPLOAD_DIR || path.join(__dirname, '../uploads'), relativePath), { force: true }));
   }
 });
 

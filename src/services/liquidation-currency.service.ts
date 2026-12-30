@@ -1,3 +1,4 @@
+import { issuedCreditAmounts, issuedCreditTotal, type IssuedCredit } from './tenant-credit.service';
 import { Decimal } from '@prisma/client/runtime/library';
 import { EstadoCobroInquilino, EstadoPagoPropietario, Prisma } from '@prisma/client';
 import { calculateLiquidationTotals } from './liquidacion-financial.service';
@@ -48,6 +49,7 @@ export type MultiCurrencyLiquidation = {
     pagos?: AmountWithCurrency[];
     pagosPropietario?: AmountWithCurrency[];
     aplicacionesCredito?: AmountWithCurrency[];
+    creditosInquilinoOrigen?: IssuedCredit[];
 };
 
 const asDecimal = (value: Decimal | number | string | null | undefined) => new Decimal(value?.toString() || 0);
@@ -61,6 +63,7 @@ export const liquidationCurrencyRelations = {
     movimientos: { select: { tipo: true, monto: true, moneda: true, esParaInmobiliaria: true } },
     pagos: { where: { anuladoEn: null }, select: { monto: true, moneda: true } },
     pagosPropietario: { where: { anuladoEn: null }, select: { monto: true, moneda: true } },
+    creditosInquilinoOrigen: issuedCreditAmounts,
     aplicacionesCredito: { select: { monto: true, creditoInquilino: { select: { moneda: true } } } }
 } satisfies Prisma.LiquidacionInclude;
 
@@ -105,7 +108,8 @@ export function getLiquidationCurrencyDecimalSummaries(liquidacion: MultiCurrenc
             const montoPropietario = contractCurrency && liquidacion.montoPropietario !== undefined
                 ? asDecimal(liquidacion.montoPropietario)
                 : totals.montoPropietario;
-            const pagos = sumRows(activeRowsInCurrency(liquidacion.pagos, moneda, liquidacion.moneda));
+            const recibidos = sumRows(activeRowsInCurrency(liquidacion.pagos, moneda, liquidacion.moneda));
+            const pagos = Decimal.max(0, recibidos.minus(issuedCreditTotal(liquidacion.creditosInquilinoOrigen, moneda)));
             const creditosAplicados = sumRows(activeRowsInCurrency(liquidacion.aplicacionesCredito, moneda, liquidacion.moneda));
             const pagadoPropietario = sumRows(activeRowsInCurrency(liquidacion.pagosPropietario, moneda, liquidacion.moneda));
             const alquilerAnticipado = contractCurrency ? asDecimal(liquidacion.montoAlquilerAnticipado) : new Decimal(0);

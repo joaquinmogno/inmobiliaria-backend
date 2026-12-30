@@ -1,3 +1,4 @@
+import { Decimal } from '@prisma/client/runtime/library';
 import { isCreditCardMethod, optionalCardId } from '../services/credit-card.service';
 import { z } from 'zod';
 import { dateOnlyString, optionalText } from '../middlewares/validation.middleware';
@@ -9,7 +10,7 @@ const movimientoInternoBaseSchema = z.object({
     detalle: z.string().trim().min(1, 'Ingresá el detalle').max(255),
     monto: z.union([z.number(), z.string().trim().regex(/^\d+(\.\d{1,2})?$/, 'Ingresá un importe con hasta dos decimales')])
         .transform(Number).pipe(z.number().positive('El importe debe ser mayor a cero').max(999999999999.99).finite())
-        .refine(value => Math.abs(value * 100 - Math.round(value * 100)) < 0.01, 'El importe admite hasta dos decimales'),
+        .refine(value => new Decimal(value).decimalPlaces() <= 2, 'El importe admite hasta dos decimales'),
     moneda: z.enum(['ARS', 'USD']).default('ARS'),
     categoria: optionalText(80),
     metodoPago: optionalText(80),

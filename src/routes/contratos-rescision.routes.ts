@@ -97,9 +97,9 @@ router.post('/:id/llaves', requirePermission('contratos.editar'), requirePermiss
             } });
             const updated = await tx.contrato.findUniqueOrThrow({ where: { id: contractId }, select: { propiedadId: true } });
             await syncPropertyOccupancy(tx, [updated.propiedadId]);
+            await auditService.log({ usuarioId: userId, inmobiliariaId, accion: 'REGISTRAR_ENTREGA_LLAVES', entidad: 'Contrato', entidadId: contractId, severidad: 'WARNING', detalle: `Acta de llaves v${acta.version}; fecha ${input.fechaEntregaLlaves}` }, tx);
             return { acta, contratoVersion: input.version + 1 };
         }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-        await auditService.log({ usuarioId: userId, inmobiliariaId, accion: 'REGISTRAR_ENTREGA_LLAVES', entidad: 'Contrato', entidadId: contractId, severidad: 'WARNING', detalle: `Acta de llaves v${result.acta.version}; fecha ${input.fechaEntregaLlaves}` });
         res.status(201).json({ actaVersion: result.acta.version, contratoVersion: result.contratoVersion, pdf: `/contratos/${contractId}/actas-llaves/1/pdf` });
     } catch (error) { handleError(res, error); }
 });
@@ -199,9 +199,9 @@ async function issue(req: AuthRequest, res: Response, revision: boolean) {
                 motivoRevision: revision ? input.motivoRevision : null,
                 creadoPorId: userId
             } });
+            await auditService.log({ usuarioId: userId, inmobiliariaId, accion: revision ? 'REVISAR_ACTA_RESCISION' : 'CERRAR_CONTRATO_SIN_RECLAMOS', entidad: 'Contrato', entidadId: contractId, severidad: 'WARNING', detalle: `Acta v${acta.version}${revision ? `: ${input.motivoRevision}` : ''}` }, tx);
             return { acta, contratoVersion: input.version + 1 };
         }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-        await auditService.log({ usuarioId: userId, inmobiliariaId, accion: revision ? 'REVISAR_ACTA_RESCISION' : 'CERRAR_CONTRATO_SIN_RECLAMOS', entidad: 'Contrato', entidadId: contractId, severidad: 'WARNING', detalle: `Acta v${result.acta.version}${revision ? `: ${input.motivoRevision}` : ''}` });
         res.status(201).json({ actaId: result.acta.id, actaVersion: result.acta.version, contratoVersion: result.contratoVersion, pdf: `/contratos/${contractId}/actas-rescision/${result.acta.version}/pdf` });
     } catch (error) { handleError(res, error); }
 }

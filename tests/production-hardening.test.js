@@ -78,7 +78,15 @@ test('liveness is independent and readiness reflects database availability', asy
     await withServer(async baseUrl => {
       prisma.$queryRaw = async () => [{ '?column?': 1 }];
       assert.equal((await fetch(`${baseUrl}/health/live`)).status, 200);
-      assert.equal((await fetch(`${baseUrl}/health/ready`)).status, 200);
+      const ready = await fetch(`${baseUrl}/health/ready`);
+      assert.equal(ready.status, 200);
+      assert.deepEqual(await ready.json(), { status: 'ready', database: 'ok' });
+      const buildId = ready.headers.get('x-propcontrol-build');
+      assert.match(buildId, /^[0-9a-f]{16}$/);
+      const apiReady = await fetch(`${baseUrl}/api/health/ready`);
+      assert.equal(apiReady.status, 200);
+      assert.equal(apiReady.headers.get('x-propcontrol-build'), buildId);
+      assert.deepEqual(await apiReady.json(), { status: 'ready', database: 'ok' });
 
       prisma.$queryRaw = async () => { throw new Error('database unavailable'); };
       const unavailable = await fetch(`${baseUrl}/health/ready`);

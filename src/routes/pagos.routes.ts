@@ -17,7 +17,7 @@ import { assertCashPeriodOpen, prepareCashCorrection } from '../services/cash-cl
 import { z } from 'zod';
 import { argentinaTodayAsDate, assertOperationalDateIsNotFuture, parseDateOnly } from '../utils/argentina-date';
 import { withPagination } from '../middlewares/pagination.middleware';
-import { getTenantCollectionState, getTenantSettlement } from '../services/tenant-credit.service';
+import { issuedCreditAmounts, issuedCreditTotal, sumAmounts } from '../services/tenant-credit.service';
 import { syncInstallmentsForLiquidationSettlement } from '../services/installment-plan-lifecycle.service';
 import { userHasPermission } from '../services/permissions.service';
 import { createLiquidationVoucherSnapshot } from '../services/liquidation-voucher.service';
@@ -274,6 +274,7 @@ router.post('/', authenticateToken, requirePermission('pagos.crear'), validateBo
                     movimientos: true,
                     pagos: { where: { anuladoEn: null } },
                     aplicacionesCredito: true,
+                    creditosInquilinoOrigen: issuedCreditAmounts,
                     contrato: {
                         include: { propiedad: true }
                     }
@@ -523,8 +524,9 @@ router.post('/:id/anular', authenticateToken, requirePermission('pagos.eliminar'
                     contrato: { select: { actasRescision: { select: { id: true }, take: 1 } } },
                     liquidacion: {
                         include: {
-                            pagos: { where: { anuladoEn: null }, select: { id: true, monto: true } },
-                            pagosPropietario: { where: { anuladoEn: null }, select: { monto: true } }
+                            creditosInquilinoOrigen: issuedCreditAmounts,
+                            pagos: { where: { anuladoEn: null }, select: { id: true, monto: true, moneda: true } },
+                            pagosPropietario: { where: { anuladoEn: null }, select: { monto: true, moneda: true } }
                         }
                     },
                     movimientoCaja: { include: { reversion: true } }
@@ -538,11 +540,14 @@ router.post('/:id/anular', authenticateToken, requirePermission('pagos.eliminar'
             if (pago.anuladoEn) {
                 throw Object.assign(new Error('El pago ya fue anulado'), { statusCode: 409, code: 'PAYMENT_ALREADY_VOIDED' });
             }
-            const cobradoLuegoDeAnular = pago.liquidacion.pagos
-                .filter(item => item.id !== pago.id)
-                .reduce((total, item) => total.plus(item.monto), new Decimal(0));
-            const entregadoPropietario = pago.liquidacion.pagosPropietario
-                .reduce((total, item) => total.plus(item.monto), new Decimal(0));
+            const cobradoLuegoDeAnular = sumAmounts(pago.liquidacion.pagos.filter(item => item.id !== pago.id), pago.moneda)
+                .minus(issuedCreditTotal(pago.liquidacion.creditosInquilinoOrigen, pago.moneda));
+            if (cobradoLuegoDeAnular.isNegative()) {
+                throw Object.assign(new Error('Este cobro respalda un saldo a favor o una devolución. Revisá los ajustes antes de anularlo.'), {
+                    statusCode: 409, code: 'PAYMENT_BACKS_TENANT_CREDIT'
+                });
+            }
+            const entregadoPropietario = sumAmounts(pago.liquidacion.pagosPropietario, pago.moneda);
             if (entregadoPropietario.greaterThan(cobradoLuegoDeAnular)
                 && !(await userHasPermission(usuarioId, (req as AuthRequest).user!.tipo, 'liquidaciones.adelantar_propietario'))) {
                 throw Object.assign(new Error('Anular este cobro aumenta un adelanto vigente. Requiere permiso para adelantar fondos al propietario.'), {

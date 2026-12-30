@@ -50,11 +50,14 @@ export async function financialOperation<T>(req: AuthRequest, execute: (tx: Pris
     if (prior) return replay(prior);
     try {
         return await prisma.$transaction(async tx => {
-            const existing = await tx.operacionFinanciera.findUnique({ where });
-            if (existing) return replay(existing);
-            const response = await execute(tx);
-            const json = JSON.parse(JSON.stringify(response));
-            await tx.operacionFinanciera.create({ data: { inmobiliariaId, usuarioId, clave: key, alcance: scope, hashSolicitud: requestHash, respuesta: json } });
+            // Reserve the unique key before any business writes. A simultaneous
+            // retry waits for the winner instead of racing its balance updates.
+            // The placeholder is never visible outside this transaction.
+            await tx.operacionFinanciera.create({
+                data: { inmobiliariaId, usuarioId, clave: key, alcance: scope, hashSolicitud: requestHash, respuesta: {} }
+            });
+            const json = JSON.parse(JSON.stringify(await execute(tx)));
+            await tx.operacionFinanciera.update({ where, data: { respuesta: json } });
             return json as T;
         }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 15000 });
     } catch (error: any) {
@@ -68,13 +71,12 @@ export async function financialOperation<T>(req: AuthRequest, execute: (tx: Pris
     }
 }
 
-// Legacy clients can submit these forms without a key. Payments still call
-// financialOperation directly and always require a key.
-export async function submissionOperation<T>(req: AuthRequest, execute: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+// Only legacy forms that opt into unkeyed submissions skip replay protection.
+export async function submissionOperation<T>(req: AuthRequest, execute: (tx: Prisma.TransactionClient) => Promise<T>, options?: { requireKey: boolean }): Promise<T> {
     const files = req.file ? [req.file] : Array.isArray(req.files) ? req.files : [];
     let keepFiles = false;
     try {
-        if (req.get('Idempotency-Key') === undefined) {
+        if (!options?.requireKey && req.get('Idempotency-Key') === undefined) {
             const result = await prisma.$transaction(execute, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
             keepFiles = true;
             return result;

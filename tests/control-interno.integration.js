@@ -1,3 +1,4 @@
+require('./financial-request-fixture');
 process.env.NODE_ENV = 'test';
 process.env.SESSION_SECRET ||= 'internal-control-integration-session-secret';
 const test = require('node:test');

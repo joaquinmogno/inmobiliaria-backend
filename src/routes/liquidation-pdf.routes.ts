@@ -1,3 +1,4 @@
+import { issuedCreditAmounts } from '../services/tenant-credit.service';
 import { Router } from 'express';
 import { prisma } from '../prisma';
 import { AuthRequest } from '../middlewares/auth.middleware';
@@ -117,6 +118,7 @@ router.get('/:id/pdf', requirePermission('liquidaciones.ver'), async (req, res) 
                     }
                 },
                 propietarioPago: true,
+                creditosInquilinoOrigen: issuedCreditAmounts,
                 pagos: { where: { anuladoEn: null } },
                 aplicacionesCredito: {
                     include: { creditoInquilino: { include: { ajusteLiquidacion: { select: { id: true, concepto: true } } } } }
@@ -369,6 +371,7 @@ router.get('/:id/pdf-propietario', requirePermission('liquidaciones.ver'), async
                     }
                 },
                 propietarioPago: true,
+                creditosInquilinoOrigen: issuedCreditAmounts,
                 pagos: { where: { anuladoEn: null } },
                 pagosPropietario: { where: { anuladoEn: null }, include: { movimientoCaja: { include: { cuentaBancaria: true } } } }
             }
