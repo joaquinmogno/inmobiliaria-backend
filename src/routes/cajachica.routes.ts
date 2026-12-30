@@ -1,3 +1,4 @@
+import { financialError, submissionOperation } from '../services/financial-operation.service';
 import { outgoingPaymentMethodSchema, optionalCardId, resolvePaymentCard } from '../services/credit-card.service';
 import { Router } from 'express';
 import { createMovementReceiptRouter } from './movement-receipt.routes';
@@ -5,7 +6,7 @@ import { prisma } from '../prisma';
 import { authenticateToken, AuthRequest, requireRecentAuthentication } from '../middlewares/auth.middleware';
 import { TipoMovimiento, MetodoPago, CuentaCaja, Prisma } from '@prisma/client';
 import { Decimal } from '@prisma/client/runtime/library';
-import { validateBody, requiredText, positiveMoney, dateOnlyString, optionalText, idParamSchema } from '../middlewares/validation.middleware';
+import { validateBody, requiredText, positiveMoney, moneyAmount, dateOnlyString, optionalText, idParamSchema } from '../middlewares/validation.middleware';
 import { requirePermission } from '../middlewares/permissions.middleware';
 import { userHasPermission } from '../services/permissions.service';
 import { copyCashMovement, personalCopySelect } from '../services/cash-personal-copy.service';
@@ -268,7 +269,7 @@ const cierreSchema = z.object({
   cuenta: z.enum(['CAJA', 'BANCO']),
   cuentaBancariaId: z.coerce.number().int().positive().optional(),
   moneda: z.enum(['ARS', 'USD']),
-  saldoDeclarado: z.coerce.number().finite(),
+  saldoDeclarado: moneyAmount('El saldo declarado'),
   motivoDiferencia: optionalText(1000)
 }).superRefine((data, ctx) => {
   if (data.cuenta === 'BANCO' && !data.cuentaBancariaId) {
@@ -375,9 +376,22 @@ router.post('/cierres/:id/reabrir', authenticateToken, requirePermission('caja_c
   }
 });
 
+// Resolve a lost response after reload without requiring the original files.
+router.get('/operacion', authenticateToken, requirePermission('caja_chica.crear'), async (req: AuthRequest, res) => {
+    const clave = req.get('Idempotency-Key');
+    if (!clave) return res.status(400).json({ message: 'Falta el identificador de operación.' });
+    const { id: usuarioId, inmobiliariaId } = req.user!;
+    const path = req.query.tipo === 'transferencia' ? '/transferencias' : '/';
+    const operation = await prisma.operacionFinanciera.findFirst({
+        where: { inmobiliariaId, usuarioId, clave, alcance: 'POST:' + req.baseUrl + path },
+        select: { clave: true }
+    });
+    res.set('Cache-Control', 'no-store').json({ registrada: Boolean(operation) });
+});
+
 // Crear nuevo movimiento manual. Los comprobantes son documentación de respaldo
 // y no alteran el importe ni el impacto contable del asiento.
-router.post('/', authenticateToken, requirePermission('caja_chica.crear'), upload.array('comprobantes', 10), validateUploadedFilesContent, cleanupFailedUpload, validateBody(movimientoCajaSchema), async (req, res) => {
+router.post('/', authenticateToken, requirePermission('caja_chica.crear'), upload.array('comprobantes', 10), validateUploadedFilesContent, cleanupFailedUpload, validateBody(movimientoCajaSchema, 'INVALID_CASH_MOVEMENT'), async (req, res) => {
     const { inmobiliariaId, id: usuarioId } = (req as AuthRequest).user!;
     const { tipo, concepto, monto, moneda, fecha, metodoPago, tarjetaId, cuentaBancariaId, observaciones } = req.body;
     const uploadedFiles = Array.isArray(req.files) ? req.files : [];
@@ -389,16 +403,8 @@ router.post('/', authenticateToken, requirePermission('caja_chica.crear'), uploa
     // El crédito se registra separado de los fondos disponibles en caja y banco.
     const cuentaFinal: CuentaCaja = metodoPago === 'EFECTIVO' ? 'CAJA' : metodoPago === 'TARJETA_CREDITO' ? 'TARJETA' : 'BANCO';
 
-    const persistedAttachments: Array<{ rutaArchivo: string; nombreArchivo: string }> = [];
-    let movimiento;
     try {
-        for (const file of uploadedFiles) {
-            const rutaArchivo = await commitUploadedFile(file, inmobiliariaId);
-            if (rutaArchivo) persistedAttachments.push({ rutaArchivo, nombreArchivo: file.originalname.slice(0, 255) });
-        }
-        // La validación y la creación comparten transacción para que un cierre
-        // concurrente no pueda intercalarse entre ambas operaciones.
-        movimiento = await prisma.$transaction(async tx => {
+        const movimiento = await submissionOperation(req as AuthRequest, async tx => {
             const card = await resolvePaymentCard(tx, { inmobiliariaId, ambito: 'CAJA', metodoPago, tarjetaId });
             const fechaMovimiento = parseDateOnly(fecha);
             assertOperationalDateIsNotFuture(fechaMovimiento, 'La fecha del movimiento de caja');
@@ -423,7 +429,12 @@ router.post('/', authenticateToken, requirePermission('caja_chica.crear'), uploa
                 moneda: moneda || 'ARS',
                 cuentaBancariaId: cuentaBancariaFinal
             });
-            return tx.movimientoCaja.create({
+            const persistedAttachments: Array<{ rutaArchivo: string; nombreArchivo: string }> = [];
+            for (const file of uploadedFiles) {
+                const rutaArchivo = await commitUploadedFile(file, inmobiliariaId);
+                if (rutaArchivo) persistedAttachments.push({ rutaArchivo, nombreArchivo: file.originalname.slice(0, 255) });
+            }
+            const movimiento = await tx.movimientoCaja.create({
                 data: {
                     inmobiliariaId,
                     tipo: tipo as TipoMovimiento,
@@ -445,25 +456,22 @@ router.post('/', authenticateToken, requirePermission('caja_chica.crear'), uploa
                     adjuntos: { select: { id: true, rutaArchivo: true, nombreArchivo: true, fechaCreacion: true } }
                 }
             });
+            await auditService.log({
+                usuarioId,
+                inmobiliariaId,
+                accion: 'CREAR_MOVIMIENTO_CAJA',
+                entidad: 'MovimientoCaja',
+                entidadId: movimiento.id,
+                detalle: `${movimiento.tipo}: ${movimiento.concepto} por ${movimiento.moneda === 'USD' ? 'US$' : '$'}${movimiento.monto}${persistedAttachments.length ? ` · ${persistedAttachments.length} comprobante(s)` : ''}`
+            }, tx);
+            return movimiento;
         });
-    } catch (error: any) {
-        await Promise.all(persistedAttachments.map(attachment => removeUploadedFile(attachment.rutaArchivo)));
-        console.error('Error al crear movimiento de caja:', error);
-        return res.status(error.statusCode || 500).json({ message: error.message || 'Error interno del servidor', code: error.code });
+        invalidatePerformanceCache(inmobiliariaId);
+        res.status(201).json(movimiento);
+    } catch (error) {
+        const failure = financialError(error);
+        res.status(failure.statusCode).json({ message: failure.message, code: failure.code });
     }
-
-    await auditService.log({
-        usuarioId,
-        inmobiliariaId,
-        accion: 'CREAR_MOVIMIENTO_CAJA',
-        entidad: 'MovimientoCaja',
-        entidadId: movimiento!.id,
-        detalle: `${movimiento!.tipo}: ${movimiento!.concepto} por ${movimiento!.moneda === 'USD' ? 'US$' : '$'}${movimiento!.monto}${persistedAttachments.length ? ` · ${persistedAttachments.length} comprobante(s)` : ''}`
-    });
-
-    invalidatePerformanceCache(inmobiliariaId);
-
-    res.status(201).json(movimiento);
 });
 
 // Permite completar el respaldo documental luego de registrar el movimiento,
@@ -521,12 +529,12 @@ router.post('/:id/comprobantes', authenticateToken, requirePermission('caja_chic
  * identificador de transferencia, de modo que el historial conserva origen y
  * destino sin alterar el saldo consolidado de bancos ni el total general.
  */
-router.post('/transferencias', authenticateToken, requirePermission('caja_chica.crear'), requireRecentAuthentication, validateBody(transferenciaInternaSchema), async (req: AuthRequest, res) => {
+router.post('/transferencias', authenticateToken, requirePermission('caja_chica.crear'), requireRecentAuthentication, validateBody(transferenciaInternaSchema, 'INVALID_INTERNAL_TRANSFER'), async (req: AuthRequest, res) => {
     const { inmobiliariaId, id: usuarioId } = req.user!;
     const { fecha, moneda, monto, cuentaOrigenId, cuentaDestinoId, concepto, observaciones } = req.body as z.infer<typeof transferenciaInternaSchema>;
 
     try {
-        const result = await prisma.$transaction(async tx => {
+        const result = await submissionOperation(req, async tx => {
             const fechaTransferencia = parseDateOnly(fecha);
             assertOperationalDateIsNotFuture(fechaTransferencia, 'La fecha de la transferencia interna');
             const cuentas = await tx.cuentaBancaria.findMany({
@@ -587,22 +595,21 @@ router.post('/transferencias', authenticateToken, requirePermission('caja_chica.
                     }
                 })
             ]);
+            await auditService.log({
+                usuarioId,
+                inmobiliariaId,
+                accion: 'TRANSFERIR_ENTRE_CUENTAS',
+                entidad: 'TransferenciaInterna',
+                entidadId: transferencia.id,
+                detalle: `${transferencia.moneda} ${transferencia.monto} desde ${origen.banco} — ${origen.nombre} hacia ${destino.banco} — ${destino.nombre}`
+            }, tx);
             return { transferencia, egreso, ingreso, origen, destino };
-        }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-
-        await auditService.log({
-            usuarioId,
-            inmobiliariaId,
-            accion: 'TRANSFERIR_ENTRE_CUENTAS',
-            entidad: 'TransferenciaInterna',
-            entidadId: result.transferencia.id,
-            detalle: `${result.transferencia.moneda} ${result.transferencia.monto} desde ${result.origen.banco} — ${result.origen.nombre} hacia ${result.destino.banco} — ${result.destino.nombre}`
         });
         invalidatePerformanceCache(inmobiliariaId);
         res.status(201).json(result);
-    } catch (error: any) {
-        console.error('Error al transferir entre cuentas:', error);
-        res.status(error.statusCode || 400).json({ message: error.message || 'No se pudo registrar la transferencia interna', code: error.code });
+    } catch (error) {
+        const failure = financialError(error);
+        res.status(failure.statusCode).json({ message: failure.message, code: failure.code });
     }
 });
 

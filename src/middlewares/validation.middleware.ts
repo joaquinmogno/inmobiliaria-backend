@@ -119,10 +119,11 @@ export const nonNegativeDecimal = (field: string) =>
 // The API accepts canonical decimals, not locale-formatted strings. All money
 // columns used by these operations are Decimal(10, 2); reject instead of
 // silently rounding excess precision or overflowing when persisted.
-const moneyAmount = (field: string) => z.union([
+export const moneyAmount = (field: string) => z.union([
     z.number().finite(),
     z.string().trim().regex(/^-?\d+(?:\.\d{1,2})?$/, `${field} debe usar punto decimal, sin separadores de miles y hasta dos decimales`)
 ]).transform(Number).pipe(z.number()
+    .min(-99_999_999.99, 'El importe debe ser de al menos -99.999.999,99')
     .max(99_999_999.99, `${field} no puede superar 99.999.999,99`)
     .refine(value => new Decimal(value).decimalPlaces() <= 2, `${field} admite hasta dos decimales`));
 

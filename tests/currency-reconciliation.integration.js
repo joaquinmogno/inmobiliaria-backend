@@ -1,6 +1,7 @@
 require('./financial-request-fixture');
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { argentinaYearMonth } = require('../dist/utils/argentina-date');
 const { prisma } = require('../dist/prisma');
 const { getAccruedFinancialReport, getMonthlyReportPeriod } = require('../dist/services/financial-reporting.service');
 assert.match(process.env.DATABASE_URL || '', /127\.0\.0\.1:55433\/propcontrol_integration(?:\?|$)/);
@@ -13,7 +14,9 @@ async function api(path, method = 'GET', body) {
   return data;
 }
 test.before(async () => {
-  const response = await fetch(`${base}/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'admin.integration@example.com', password: 'ProdTest!2026_Strong' }) });
+  const { INTEGRATION_ADMIN_EMAIL: email, INTEGRATION_ADMIN_PASSWORD: password } = process.env;
+  assert.ok(email && password, 'Definí INTEGRATION_ADMIN_EMAIL e INTEGRATION_ADMIN_PASSWORD para la base de prueba.');
+  const response = await fetch(`${base}/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, password }) });
   assert.equal(response.status, 200);
   const data = await response.json();
   const cookie = response.headers.getSetCookie().join(',').match(/pc_session=([^;,\s]+)/)[1];
@@ -53,6 +56,11 @@ async function projections(f) {
 
 test('informe: documentos, resúmenes, deuda secundaria y movimientos vinculados concilian por moneda', async () => {
   const initial = await api('/reportes/dashboard');
+  // The fixtures belong to November 2026. The dashboard always reports the
+  // current Argentine month and its operational pending counts span all months.
+  const { id: agencyId } = await prisma.inmobiliaria.findFirstOrThrow();
+  const november = getMonthlyReportPeriod(2026, 11);
+  const baseline = await getAccruedFinancialReport(prisma, agencyId, november);
   const initialCash = await api('/cajachica/resumen?mes=11&anio=2026');
   const a = await fixture('USD', 1000, 0, [income('ARS', 135760)]);
   await fixture('USD', 1400);
@@ -63,8 +71,13 @@ test('informe: documentos, resúmenes, deuda secundaria y movimientos vinculados
   const snapshot = JSON.stringify(documentVersion.fotografia);
   assert.deepEqual(confirmed.resumenMonedas.map(s => [s.moneda, s.netoACobrar, s.montoPropietario]), [['ARS', 115000, 105000], ['USD', 100, 100]]);
   const dashboard = await api('/reportes/dashboard');
-  assert.equal(dashboard.finanzas.devengado.porMoneda.ARS.facturado - initial.finanzas.devengado.porMoneda.ARS.facturado, 250760);
-  assert.equal(dashboard.finanzas.devengado.porMoneda.USD.facturado - initial.finanzas.devengado.porMoneda.USD.facturado, 3500);
+  const [year, month] = argentinaYearMonth().split('-').map(Number);
+  const current = await getAccruedFinancialReport(prisma, agencyId, getMonthlyReportPeriod(year, month));
+  assert.equal(dashboard.finanzas.devengado.periodo, current.periodo);
+  assert.deepEqual(dashboard.finanzas.devengado.porMoneda, current.porMoneda);
+  const billed = await getAccruedFinancialReport(prisma, agencyId, november);
+  assert.equal(billed.porMoneda.ARS.facturado - baseline.porMoneda.ARS.facturado, 250760);
+  assert.equal(billed.porMoneda.USD.facturado - baseline.porMoneda.USD.facturado, 3500);
 
   const arsPayment = await collect(qa, 'ARS', 115000);
   // Reproduce estados históricos desactualizados sin tocar los importes.
@@ -103,7 +116,7 @@ test('informe: documentos, resúmenes, deuda secundaria y movimientos vinculados
   assert.equal(cash[0].monto.toString(), payout.monto.toString());
   assert.equal(cash[0].tipo, 'EGRESO');
   const report = await getAccruedFinancialReport(prisma, qa.agency.id, getMonthlyReportPeriod(2026, 11));
-  assert.equal(report.porMoneda.ARS.pagadoPropietarios - initial.finanzas.devengado.porMoneda.ARS.pagadoPropietarios, 50000);
+  assert.equal(report.porMoneda.ARS.pagadoPropietarios - baseline.porMoneda.ARS.pagadoPropietarios, 50000);
   assert.equal(JSON.stringify((await prisma.comprobanteLiquidacion.findUniqueOrThrow({ where: { id: documentVersion.id } })).fotografia), snapshot);
 
   // Una anulación vuelve a abrir sólo la moneda correspondiente y conserva Caja por contrapartida.

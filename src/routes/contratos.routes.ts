@@ -1,3 +1,4 @@
+import { submissionOperation, financialError } from '../services/financial-operation.service';
 import { updateContractPhones } from '../services/contract-phones.service';
 import { isPersonIdentityUniqueConflict, PERSON_IDENTITY_DUPLICATE_CODE, PERSON_IDENTITY_DUPLICATE_MESSAGE } from '../utils/person-identity';
 import { Router } from 'express';
@@ -83,10 +84,9 @@ router.post('/', requirePermission('contratos.crear'), upload.single('pdf'), val
     const fechaInicio = parseDateOnly(payload.fechaInicio);
     const fechaFin = parseDateOnly(payload.fechaFin);
 
-    const contractFilePath = await commitUploadedFile(req.file, inmobiliariaId);
-
     try {
-        const contract = await prisma.$transaction(async (tx) => {
+        const contract = await submissionOperation(authReq, async tx => {
+            const contractFilePath = await commitUploadedFile(req.file, inmobiliariaId);
             if (payload.borradorId) await lockContractDraft(tx, payload.borradorId, authReq.user!);
             const draft = payload.borradorId ? await tx.borradorContrato.findFirst({
                 where: {
@@ -272,21 +272,20 @@ router.post('/', requirePermission('contratos.crear'), upload.single('pdf'), val
                 });
             }
 
-            return { newContract, propiedad, contratoAnterior };
-        }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-
-        await auditService.log({
-            usuarioId: userId,
-            inmobiliariaId,
-            accion: 'CREAR_CONTRATO',
-            entidad: 'Contrato',
-            entidadId: contract.newContract.id,
-            detalle: contract.contratoAnterior
-                ? `Contrato creado como renovación del contrato #${contract.contratoAnterior.id} para propiedad: ${contract.propiedad.direccion}`
-                : `Contrato creado${payload.borradorId ? ` desde borrador #${payload.borradorId}` : ''} para propiedad: ${contract.propiedad.direccion}`
+            await auditService.log({
+                usuarioId: userId,
+                inmobiliariaId,
+                accion: 'CREAR_CONTRATO',
+                entidad: 'Contrato',
+                entidadId: newContract.id,
+                detalle: contratoAnterior
+                    ? `Contrato creado como renovación del contrato #${contratoAnterior.id} para propiedad: ${propiedad.direccion}`
+                    : `Contrato creado${payload.borradorId ? ` desde borrador #${payload.borradorId}` : ''} para propiedad: ${propiedad.direccion}`
+            }, tx);
+            return newContract;
         });
-
-        res.status(201).json(contract.newContract);
+        invalidatePerformanceCache(inmobiliariaId);
+        res.status(201).json(contract);
     } catch (error) {
         const appError = buildContractCreateError(error, authReq.requestId);
         logger.error('Error creating contract', {
@@ -316,45 +315,39 @@ router.post('/:id/adjuntos', requirePermission('contratos.editar'), upload.singl
         return res.status(400).json({ message: 'No se subió ningún archivo' });
     }
 
-    const filePath = await commitUploadedFile(req.file, inmobiliariaId);
-    let attachmentCreated = false;
-
+    const file = req.file;
     try {
-        const contract = await prisma.contrato.findFirst({
-            where: { id: Number(id), inmobiliariaId }
+        const attachment = await submissionOperation(req as AuthRequest, async tx => {
+            const contract = await tx.contrato.findFirst({
+                where: { id: Number(id), inmobiliariaId }, select: { id: true }
+            });
+            if (!contract) throw new AppError('Contrato no encontrado', { statusCode: 404, code: 'CONTRACT_NOT_FOUND' });
+            const filePath = await commitUploadedFile(file, inmobiliariaId);
+            const attachment = await tx.adjuntoContrato.create({
+                data: {
+                    rutaArchivo: filePath!,
+                    nombreArchivo: nombreArchivo || file.originalname,
+                    contratoId: Number(id),
+                    tipo: tipo === 'ADENDA' ? TipoDocumentoContrato.ADENDA : TipoDocumentoContrato.ADJUNTO,
+                    fechaDocumento: fechaDocumento ? parseDateOnly(fechaDocumento) : argentinaTodayAsDate(),
+                    observacion: observacion || null,
+                    creadoPorId: userId
+                }
+            });
+            await auditService.log({
+                usuarioId: userId,
+                inmobiliariaId,
+                accion: 'AGREGAR_ADJUNTO_CONTRATO',
+                entidad: 'Contrato',
+                entidadId: Number(id),
+                detalle: `${attachment.tipo === TipoDocumentoContrato.ADENDA ? 'Adenda' : 'Adjunto'} agregado: ${attachment.nombreArchivo || file.originalname}`
+            }, tx);
+            return attachment;
         });
-
-        if (!contract) {
-            await removeUploadedFile(filePath);
-            return res.status(404).json({ message: 'Contrato no encontrado' });
-        }
-
-        const attachment = await prisma.adjuntoContrato.create({
-            data: {
-                rutaArchivo: filePath!,
-                nombreArchivo: nombreArchivo || req.file.originalname,
-                contratoId: Number(id),
-                tipo: tipo === 'ADENDA' ? TipoDocumentoContrato.ADENDA : TipoDocumentoContrato.ADJUNTO,
-                fechaDocumento: fechaDocumento ? parseDateOnly(fechaDocumento) : argentinaTodayAsDate(),
-                observacion: observacion || null,
-                creadoPorId: userId
-            }
-        });
-        attachmentCreated = true;
-
-        await auditService.log({
-            usuarioId: (req as AuthRequest).user!.id,
-            inmobiliariaId,
-            accion: 'AGREGAR_ADJUNTO_CONTRATO',
-            entidad: 'Contrato',
-            entidadId: Number(id),
-            detalle: `${attachment.tipo === TipoDocumentoContrato.ADENDA ? 'Adenda' : 'Adjunto'} agregado: ${attachment.nombreArchivo || req.file.originalname}`
-        });
-
         res.status(201).json(attachment);
     } catch (error) {
-        if (!attachmentCreated) await removeUploadedFile(filePath);
-        res.status(500).json({ message: 'Error al subir adjunto' });
+        const failure = financialError(error);
+        res.status(failure.statusCode).json({ message: failure.message, code: failure.code });
     }
 });
 

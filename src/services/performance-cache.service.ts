@@ -10,14 +10,17 @@ export async function cached<T>(key: string, ttlMs: number, loader: () => Promis
     if (pending) return pending;
 
     const promise = loader().then(value => {
-        cache.set(key, { value, expiresAt: Date.now() + ttlMs });
+        if (inFlight.get(key) === promise) cache.set(key, { value, expiresAt: Date.now() + ttlMs });
         return value;
-    }).finally(() => inFlight.delete(key));
+    }).finally(() => {
+        if (inFlight.get(key) === promise) inFlight.delete(key);
+    });
     inFlight.set(key, promise);
     return promise;
 }
 
 export function invalidatePerformanceCache(inmobiliariaId: number) {
     const prefix = `inmobiliaria:${inmobiliariaId}:`;
+    for (const key of inFlight.keys()) if (key.startsWith(prefix)) inFlight.delete(key);
     for (const key of cache.keys()) if (key.startsWith(prefix)) cache.delete(key);
 }
