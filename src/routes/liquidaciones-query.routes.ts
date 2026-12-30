@@ -7,6 +7,7 @@ import { requirePermission } from '../middlewares/permissions.middleware';
 import { prisma } from '../prisma';
 import { auditService } from '../services/audit.service';
 import { argentinaTodayAsDate, parseDateOnly } from '../utils/argentina-date';
+import { observeMonthlyPreparation } from '../services/monthly-performance.service';
 import { cached } from '../services/performance-cache.service';
 import { getMonthlyLiquidationPreparation, pagePreparation } from '../services/liquidation-preparation.service';
 import { getVoucherSummary, readLiquidationVoucherSnapshot, restoreVoucherSnapshotCurrencies } from '../services/liquidation-voucher.service';
@@ -160,11 +161,13 @@ router.get('/preparacion', requirePermission('liquidaciones.ver'), async (req, r
     if (!/^\d{4}-(0[1-9]|1[0-2])-01$/.test(periodo)) {
         return res.status(400).json({ message: 'El período debe tener formato YYYY-MM-01', code: 'INVALID_LIQUIDATION_PERIOD' });
     }
+    if (res.destroyed) return;
+    const sample = observeMonthlyPreparation(res, (req as AuthRequest).user!.id);
     try {
         const paginated = req.query.page !== undefined;
         const prepare = () => getMonthlyLiquidationPreparation(inmobiliariaId, parseDateOnly(periodo));
         const preparation = paginated
-            ? await cached('inmobiliaria:' + inmobiliariaId + ':preparacion:' + periodo, 15_000, prepare)
+            ? await cached('inmobiliaria:' + inmobiliariaId + ':preparacion:' + periodo, 15_000, prepare, state => { sample.cache = state; })
             : await prepare();
         await auditService.log({
             usuarioId: (req as AuthRequest).user!.id,
@@ -173,7 +176,10 @@ router.get('/preparacion', requirePermission('liquidaciones.ver'), async (req, r
             entidad: 'Liquidacion',
             detalle: JSON.stringify({ periodo, resumen: preparation.resumen })
         });
-        res.json(paginated ? pagePreparation(preparation, req.query) : preparation);
+        const result = paginated ? pagePreparation(preparation, req.query) : preparation;
+        sample.rows = preparation.data.length;
+        sample.sent = result.data.length;
+        res.json(result);
     } catch (error) {
         console.error('Error preparing monthly liquidations:', error);
         res.status(500).json({ message: 'No se pudo preparar el período' });

@@ -231,3 +231,14 @@ test('cada nota sólo genera el nuevo excedente, incluso si ya hubo devolución 
     assert.equal(reverse.status, 409);
     assert.equal(reverse.body.code, 'PAYMENT_BACKS_TENANT_CREDIT');
 });
+
+test('un pedido cancelado en cada planilla no deja movimientos ni archivos si llega tarde', async () => {
+    for (const route of ['/control-interno', '/teodoro', '/daniel']) {
+        const key = randomUUID();
+        const before = storedFiles();
+        assert.deepEqual(success(await request(route + '/operacion/cancelar', {}, key), 200), { registrada: false, cancelada: true });
+        assert.equal((await request(route, internal(key, 'tardío'), key)).status, 409);
+        assert.equal(await prisma.movimientoInterno.count({ where: { detalle: key } }), 0);
+        assert.equal(storedFiles(), before);
+    }
+});

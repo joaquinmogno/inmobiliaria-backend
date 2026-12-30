@@ -24,7 +24,7 @@ async function login(email, pass) {
   return { cookie: `pc_session=${res.headers.getSetCookie().join(',').match(/pc_session=([^;,\s]+)/)[1]}; pc_csrf=${body.csrfToken}`, csrf: body.csrfToken };
 }
 async function request(path, method = 'GET', body, auth = session) {
-  return fetch(`${base}${path}`, { method, headers: { cookie: auth.cookie, 'x-csrf-token': auth.csrf,
+  return fetch(`${base}${path}`, { method, headers: { ...(auth.key ? { 'Idempotency-Key': auth.key } : {}), cookie: auth.cookie, 'x-csrf-token': auth.csrf,
     ...(body !== undefined && !(body instanceof FormData) ? { 'content-type': 'application/json' } : {}) },
     ...(body === undefined ? {} : { body: body instanceof FormData ? body : JSON.stringify(body) }) });
 }
@@ -197,4 +197,34 @@ test('operators cannot access another creator or agency, including attachments a
   const foreignUser = { ...admin, inmobiliariaId: agency.id + 10000 };
   await assert.rejects(prisma.$transaction(tx => lockContractDraft(tx, saved.id, foreignUser)), error => error.code === 'DRAFT_NOT_FOUND');
   assert.equal(await prisma.borradorContrato.count({ where: { id: saved.id, ...draftScope(foreignUser) } }), 0);
+});
+
+test('reintentos de alta y actualización conservan el borrador, su versión y un evento por escritura', async () => {
+  const path = '/contratos/borradores';
+  const datos = empty();
+  datos.form.address = 'Borrador único ' + Date.now();
+  const key = () => ({ ...session, key: require('node:crypto').randomUUID() });
+  const first = key();
+  const create = () => json(path, 'POST', { datos }, first);
+  const [a,b] = await Promise.all([create(), create()]);
+  assert.equal(a.status, 201);
+  assert.equal(b.status, 201);
+  assert.equal(a.data.id, b.data.id);
+  const id = a.data.id;
+  const actual = path + '/' + id;
+  const next = key();
+  datos.form.address += ' B';
+  assert.equal((await create()).status, 409);
+  const edit = () => json(actual, 'PUT', { version: 1, datos }, next);
+  assert.equal((await edit()).data.version, 2);
+  assert.equal((await edit()).data.version, 2);
+  for (const accion of ['CREAR_BORRADOR_CONTRATO','ACTUALIZAR_BORRADOR_CONTRATO']) {
+    assert.equal(await prisma.auditLog.count({ where: { entidadId: id, accion } }), 1);
+  }
+  assert.equal((await json(actual, 'PUT', { version: 2, datos })).data.version, 3);
+  assert.equal((await edit()).status, 409);
+  await json(actual, 'DELETE');
+  assert.equal((await edit()).status, 404);
+  datos.form.address = a.data.datos.form.address;
+  assert.equal((await create()).status, 404);
 });

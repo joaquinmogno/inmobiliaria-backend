@@ -1,0 +1,41 @@
+name: Verificar backend
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: integration
+          POSTGRES_PASSWORD: disposable
+          POSTGRES_DB: propcontrol_integration
+        ports:
+          - 55433:5432
+        options: >-
+          --health-cmd "pg_isready -U integration -d propcontrol_integration"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      DATABASE_URL: postgresql://integration:disposable@127.0.0.1:55433/propcontrol_integration
+      NODE_ENV: test
+      SESSION_SECRET: disposable-session-key-for-ci-only-never-use-in-production
+      INTEGRATION_ADMIN_EMAIL: admin.integration@example.com
+      INTEGRATION_ADMIN_PASSWORD: ProdTest!2026_Strong
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: sudo apt-get update && sudo apt-get install -y poppler-utils
+      - run: npm ci
+      - run: npx prisma generate
+      - run: npm test
+      - run: bash scripts/check-integration.sh

@@ -3,7 +3,7 @@ FROM node:22-alpine3.23 AS builder
 WORKDIR /app
 ENV PRISMA_ENGINES_CACHE_DIR=/app/prisma-engines
 ENV DATABASE_URL=postgresql://build:build@localhost:5432/build?schema=public
-RUN apk add --no-cache openssl \
+RUN apk add --no-cache openssl poppler-utils \
   && mkdir -p /app/prisma-engines
 
 COPY package*.json ./
@@ -16,7 +16,8 @@ COPY . .
 
 RUN npx prisma generate
 
-RUN npm run build
+# A failing test must stop the image before the runtime stage.
+RUN npm test
 
 FROM node:22-alpine3.23
 

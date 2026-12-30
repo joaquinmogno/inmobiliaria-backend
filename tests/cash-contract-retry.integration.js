@@ -117,3 +117,23 @@ test('cierre: el saldo negativo conserva signo y centavos y exige justificar la 
     assert.equal(Number(closed.data.saldoDeclarado), -1000.50);
     assert.equal(Number(closed.data.diferencia), -1000.50);
 });
+
+test('cancelación confirmada gana o reconoce la escritura y nunca libera la clave para una petición tardía', async () => {
+    for (const order of ['cancelar', 'guardar', 'simultáneo']) {
+        const key = randomUUID();
+        const send = () => post('/cajachica', key, { concepto: key, tipo: 'INGRESO', fecha: today, monto: 220.20 });
+        const cancel = () => post('/cajachica/operacion/cancelar', key, {});
+        const [cancelled, saved] = order === 'cancelar' ? [await cancel(), await send()]
+            : order === 'guardar' ? [await send(), await cancel()].reverse() : await Promise.all([cancel(), send()]);
+        assert.equal(cancelled.status, 200, JSON.stringify(cancelled.data));
+        const registered = cancelled.data.registrada;
+        assert.equal(cancelled.data.cancelada, !registered);
+        assert.equal(saved.status, registered ? 201 : 409, JSON.stringify(saved.data));
+        assert.deepEqual((await cancel()).data, cancelled.data);
+        assert.equal((await send()).status, registered ? 201 : 409);
+        assert.equal((await post('/teodoro/operacion/cancelar', key, {})).status, 409);
+        assert.equal(await prisma.movimientoCaja.count({ where: { concepto: key } }), registered ? 1 : 0);
+        const record = await prisma.operacionFinanciera.findFirstOrThrow({ where: { clave: key } });
+        assert.equal(await prisma.auditLog.count({ where: { accion: 'CANCELAR_ENVIO_PENDIENTE', entidadId: record.id } }), registered ? 0 : 1);
+    }
+});

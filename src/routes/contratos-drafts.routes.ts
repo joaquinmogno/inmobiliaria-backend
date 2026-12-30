@@ -1,3 +1,4 @@
+import { isTransactionConflict, submissionOperation } from '../services/financial-operation.service';
 import { Router } from 'express';
 import { createHash } from 'crypto';
 import { createReadStream } from 'fs';
@@ -71,62 +72,55 @@ router.get('/:id', requirePermission('contratos.crear'), async (req, res, next) 
     } catch (error) { next(error); }
 });
 
-router.post('/', requirePermission('contratos.crear'), validateBody(contractDraftWriteSchema), async (req, res) => {
-    const user = (req as AuthRequest).user!;
-    try {
-        const draft = await prisma.borradorContrato.create({
-            data: {
-                datos: req.body.datos,
-                inmobiliariaId: user.inmobiliariaId,
-                creadoPorId: user.id,
-                actualizadoPorId: user.id
-            },
-            include: draftInclude
-        });
+const changed = () => new AppError('Otra pestaña guardó una versión nueva. Tus cambios siguen en el formulario. Copialos antes de cerrar y volver a continuar el borrador actualizado.', {
+    statusCode: 409, code: 'DRAFT_CHANGED'
+});
+
+// Keep only a receipt in the shared idempotency registry. Never return a copy
+// of a deleted/converted draft or silently adopt a later editor's version.
+async function writeDraft(req: AuthRequest, id?: number) {
+    const user = req.user!;
+    const scope = draftScope(user);
+    const receipt = await submissionOperation(req, async tx => {
+        if (id !== undefined) {
+            await lockContractDraft(tx, id, user);
+            const result = await tx.borradorContrato.updateMany({
+                where: { id, ...scope, version: req.body.version },
+                data: { datos: req.body.datos, actualizadoPorId: user.id, version: { increment: 1 } }
+            });
+            if (!result.count) throw changed();
+        }
+        const draft = id !== undefined
+            ? await tx.borradorContrato.findFirstOrThrow({ where: { id, ...scope }, select: { id: true, version: true } })
+            : await tx.borradorContrato.create({
+                data: { datos: req.body.datos, inmobiliariaId: user.inmobiliariaId, creadoPorId: user.id, actualizadoPorId: user.id },
+                select: { id: true, version: true }
+            });
         await auditService.log({
-            usuarioId: user.id,
-            inmobiliariaId: user.inmobiliariaId,
-            accion: 'CREAR_BORRADOR_CONTRATO',
-            entidad: 'BorradorContrato',
-            entidadId: draft.id,
-            detalle: `Borrador de contrato guardado: ${draftSummary(draft.datos).direccion}`
-        });
-        res.status(201).json(withSummary(draft));
-    } catch (error) {
-        console.error('Error creating contract draft:', error);
-        res.status(500).json({ message: 'No se pudo guardar el borrador' });
-    }
+            usuarioId: user.id, inmobiliariaId: user.inmobiliariaId,
+            accion: id === undefined ? 'CREAR_BORRADOR_CONTRATO' : 'ACTUALIZAR_BORRADOR_CONTRATO',
+            entidad: 'BorradorContrato', entidadId: draft.id,
+            detalle: `Borrador de contrato ${id === undefined ? 'guardado' : 'actualizado'}: ${draftSummary(req.body.datos).direccion}`
+        }, tx);
+        return draft;
+    }).catch(error => {
+        if (isTransactionConflict(error) || error?.code === 'TRANSACTION_CONFLICT') throw changed();
+        throw error;
+    });
+    const current = await prisma.borradorContrato.findFirst({ where: { id: receipt.id, ...scope }, include: draftInclude });
+    if (!current) throw new AppError('Borrador no encontrado', { statusCode: 404, code: 'DRAFT_NOT_FOUND' });
+    if (current.version !== receipt.version) throw changed();
+    return withSummary(current);
+}
+
+router.post('/', requirePermission('contratos.crear'), validateBody(contractDraftWriteSchema), async (req, res) => {
+    res.status(201).json(await writeDraft(req as AuthRequest));
 });
 
 router.put('/:id', requirePermission('contratos.crear'), validateBody(contractDraftUpdateSchema), async (req, res) => {
-    const user = (req as AuthRequest).user!;
     const id = Number(req.params.id);
-    try {
-        const draft = await prisma.$transaction(async tx => {
-            const updated = await tx.borradorContrato.updateMany({
-                where: { id, ...draftScope(user), version: req.body.version },
-                data: { datos: req.body.datos, actualizadoPorId: user.id, version: { increment: 1 } }
-            });
-            return updated.count ? tx.borradorContrato.findFirstOrThrow({ where: { id, ...draftScope(user) }, include: draftInclude }) : null;
-        });
-        if (!draft) {
-            const exists = await prisma.borradorContrato.findFirst({ where: { id, ...draftScope(user) }, select: { id: true } });
-            if (!exists) return res.status(404).json({ message: 'Borrador no encontrado' });
-            return res.status(409).json({ message: 'Otra pestaña guardó una versión nueva. Tus cambios siguen en el formulario. Copialos antes de cerrar y volver a continuar el borrador actualizado.', code: 'DRAFT_CHANGED' });
-        }
-        await auditService.log({
-            usuarioId: user.id,
-            inmobiliariaId: user.inmobiliariaId,
-            accion: 'ACTUALIZAR_BORRADOR_CONTRATO',
-            entidad: 'BorradorContrato',
-            entidadId: id,
-            detalle: `Borrador de contrato actualizado: ${draftSummary(draft.datos).direccion}`
-        });
-        res.json(withSummary(draft));
-    } catch (error) {
-        console.error('Error updating contract draft:', error);
-        res.status(500).json({ message: 'No se pudo actualizar el borrador' });
-    }
+    if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ message: 'Borrador inválido.' });
+    res.json(await writeDraft(req as AuthRequest, id));
 });
 
 router.post('/:id/adjuntos', requirePermission('contratos.crear'), upload.single('archivo'), validateUploadedFileContent, cleanupFailedUpload, validateBody(contractDraftAttachmentSchema), async (req, res) => {

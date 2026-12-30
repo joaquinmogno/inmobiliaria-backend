@@ -10,19 +10,24 @@ const readTree = (directory, extension) => fs.readdirSync(directory, { withFileT
   return entry.name.endsWith(extension) ? [fs.readFileSync(target, 'utf8')] : [];
 }).join('\n');
 
-test('each assignable permission is wired to a frontend route/control and backend behavior', () => {
-  const repositoryRoot = path.resolve(__dirname, '../..');
-  const frontendComponents = readTree(path.join(repositoryRoot, 'inmobiliaria-frontend/src'), '.tsx');
-  const appRoutes = fs.readFileSync(path.join(repositoryRoot, 'inmobiliaria-frontend/src/routes/AppRouter.tsx'), 'utf8');
-  const sidebar = fs.readFileSync(path.join(repositoryRoot, 'inmobiliaria-frontend/src/layouts/Sidebar.tsx'), 'utf8');
-  const backendRoutes = readTree(path.join(repositoryRoot, 'inmobiliaria-backend/src/routes'), '.ts');
-
-  for (const capability of ROLE_PERMISSION_CAPABILITIES) {
-    assert.ok(
-      appRoutes.includes(capability.route) || sidebar.includes(capability.route),
-      `${capability.key} does not have a reachable frontend route (${capability.route})`
-    );
-    assert.ok(frontendComponents.includes(capability.key), `${capability.key} is not used by a frontend control`);
-    assert.ok(backendRoutes.includes(capability.key), `${capability.key} is not enforced by backend behavior`);
+test('each assignable permission is enforced by a backend route', () => {
+  const routes = readTree(path.join(__dirname, '../src/routes'), '.ts');
+  for (const { key } of ROLE_PERMISSION_CAPABILITIES) {
+    assert.ok(routes.includes(key), key + ' is not enforced by backend behavior');
   }
 });
+
+// Standalone builds have their own checks. With both repositories available
+// also compare the actual API catalog to the current frontend sources.
+const frontend = path.resolve(__dirname, '../../inmobiliaria-frontend');
+if (fs.existsSync(frontend)) {
+  test('the sibling frontend implements every permission and route in the API catalog', () => {
+    const components = readTree(path.join(frontend, 'src'), '.tsx');
+    const routes = fs.readFileSync(path.join(frontend, 'src/routes/AppRouter.tsx'), 'utf8');
+    const sidebar = fs.readFileSync(path.join(frontend, 'src/layouts/Sidebar.tsx'), 'utf8');
+    for (const { key, route } of ROLE_PERMISSION_CAPABILITIES) {
+      assert.ok(routes.includes(route) || sidebar.includes(route), key + ' has no reachable route ' + route);
+      assert.ok(components.includes(key), key + ' is not used by a frontend control');
+    }
+  });
+}

@@ -18,7 +18,7 @@ async function login(email, password) {
   const cookies = res.headers.getSetCookie().join(',');
   const token = cookies.match(/pc_session=([^;,\s]+)/)?.[1];
   assert.ok(token);
-  return { cookie: `pc_session=${token}; pc_csrf=${auth.csrfToken}`, csrf: auth.csrfToken };
+  return { actor: auth.user.nombreCompleto, cookie: `pc_session=${token}; pc_csrf=${auth.csrfToken}`, csrf: auth.csrfToken };
 }
 
 async function request(path, method = 'GET', body, auth = session) {
@@ -85,7 +85,7 @@ test('una única nota se comparte con meses existentes y nuevos; al eliminarla d
   assert.equal(saved.data.texto, text);
   assert.equal(saved.data.version, 2);
   assert.ok(saved.data.actualizadaEn);
-  assert.equal(saved.data.actualizadaPor.nombreCompleto, 'Administrador Integration');
+  assert.equal(saved.data.actualizadaPor.nombreCompleto, session.actor);
   for (const month of [await detail(liq.id), await detail(november.id), await period(contract.id, '2026-12-01')]) {
     assert.deepEqual(month.notaInternaContrato, saved.data);
     assert.equal(internalAudit(month).length, 1);

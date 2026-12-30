@@ -15,6 +15,7 @@ export type CashPeriodInput = {
 export type CashMovementPeriod = Pick<CashPeriodInput, 'fecha' | 'cuenta' | 'moneda' | 'cuentaBancariaId'>;
 
 type CashClosingSnapshot = {
+  version?: number;
   inmobiliariaId: number;
   periodo: Date;
   cuenta: CuentaCaja;
@@ -72,6 +73,9 @@ export async function closeCashPeriod(db: Prisma.TransactionClient | any, input:
   const scope = closingScopeForPeriod(input);
   const existing = await findClosing(db, scope);
 
+  if (input.version !== undefined && input.version !== (existing?.version ?? 0)) {
+    throw new AppError('El cierre cambió. Revisá la versión actual antes de confirmar.', { statusCode: 409, code: 'CASH_CLOSING_CHANGED' });
+  }
   if (existing?.estado === 'CERRADO') {
     throw new AppError('El período de caja ya está cerrado. Reabrilo con autorización antes de volver a cerrarlo.', {
       statusCode: 409,
@@ -142,13 +146,16 @@ export async function closeCashPeriod(db: Prisma.TransactionClient | any, input:
 /** Reabre una conciliación cerrada y conserva la fotografía de esa transición. */
 export async function reopenCashPeriod(
   db: Prisma.TransactionClient | any,
-  input: { cierreId: number; inmobiliariaId: number; usuarioId: number; motivo: string }
+  input: { version?: number; cierreId: number; inmobiliariaId: number; usuarioId: number; motivo: string }
 ) {
   const existing = await db.cierreCaja.findFirst({
     where: { id: input.cierreId, inmobiliariaId: input.inmobiliariaId }
   });
   if (!existing) {
     throw new AppError('Cierre no encontrado', { statusCode: 404, code: 'CASH_CLOSING_NOT_FOUND' });
+  }
+  if (input.version !== undefined && input.version !== (existing?.version ?? 0)) {
+    throw new AppError('El cierre cambió. Revisá la versión actual antes de confirmar.', { statusCode: 409, code: 'CASH_CLOSING_CHANGED' });
   }
   if (existing.estado !== 'CERRADO') {
     throw new AppError('El período ya está reabierto.', {

@@ -1,3 +1,4 @@
+import { cancelPendingSubmission, submissionStatus } from '../services/submission-recovery.service';
 import { financialError, submissionOperation } from '../services/financial-operation.service';
 import { outgoingPaymentMethodSchema, optionalCardId, resolvePaymentCard } from '../services/credit-card.service';
 import { Router } from 'express';
@@ -265,6 +266,7 @@ router.get('/cierres', authenticateToken, requirePermission('caja_chica.ver'), a
 });
 
 const cierreSchema = z.object({
+  version: z.number().int().nonnegative().optional(),
   periodo: dateOnlyString('El período').refine(value => value.endsWith('-01')),
   cuenta: z.enum(['CAJA', 'BANCO']),
   cuentaBancariaId: z.coerce.number().int().positive().optional(),
@@ -313,6 +315,7 @@ router.post('/cierres', authenticateToken, requirePermission('caja_chica.cerrar'
       }
 
       const { cierre, transition } = await closeCashPeriod(tx, {
+        version: body.version,
         inmobiliariaId,
         periodo,
         cuenta: body.cuenta as CuentaCaja,
@@ -348,7 +351,7 @@ router.post('/cierres', authenticateToken, requirePermission('caja_chica.cerrar'
   }
 });
 
-router.post('/cierres/:id/reabrir', authenticateToken, requirePermission('caja_chica.reabrir'), requireRecentAuthentication, validateBody(anulacionSchema), async (req, res) => {
+router.post('/cierres/:id/reabrir', authenticateToken, requirePermission('caja_chica.reabrir'), requireRecentAuthentication, validateBody(anulacionSchema.extend({ version: z.number().int().positive().optional() })), async (req, res) => {
   const { inmobiliariaId, id: usuarioId } = (req as AuthRequest).user!;
   const cierreId = Number(req.params.id);
   if (!Number.isInteger(cierreId) || cierreId <= 0) {
@@ -357,7 +360,7 @@ router.post('/cierres/:id/reabrir', authenticateToken, requirePermission('caja_c
 
   try {
     const updated = await prisma.$transaction(async tx => {
-      const updated = await reopenCashPeriod(tx, { cierreId, inmobiliariaId, usuarioId, motivo: req.body.motivo });
+      const updated = await reopenCashPeriod(tx, { cierreId, version: req.body.version, inmobiliariaId, usuarioId, motivo: req.body.motivo });
       await auditService.log({
         usuarioId,
         inmobiliariaId,
@@ -399,15 +402,13 @@ router.get('/operaciones-recientes', authenticateToken, requirePermission('caja_
 
 // Resolve a lost response after reload without requiring the original files.
 router.get('/operacion', authenticateToken, requirePermission('caja_chica.crear'), async (req: AuthRequest, res) => {
-    const clave = req.get('Idempotency-Key');
-    if (!clave) return res.status(400).json({ message: 'Falta el identificador de operación.' });
-    const { id: usuarioId, inmobiliariaId } = req.user!;
     const path = req.query.tipo === 'transferencia' ? '/transferencias' : '/';
-    const operation = await prisma.operacionFinanciera.findFirst({
-        where: { inmobiliariaId, usuarioId, clave, alcance: 'POST:' + req.baseUrl + path },
-        select: { clave: true }
-    });
-    res.set('Cache-Control', 'no-store').json({ registrada: Boolean(operation) });
+    res.set('Cache-Control', 'no-store').json(await submissionStatus(req, path));
+});
+
+router.post('/operacion/cancelar', authenticateToken, requirePermission('caja_chica.crear'), async (req: AuthRequest, res) => {
+    const path = req.query.tipo === 'transferencia' ? '/transferencias' : '/';
+    res.json(await cancelPendingSubmission(req, path));
 });
 
 // Crear nuevo movimiento manual. Los comprobantes son documentación de respaldo

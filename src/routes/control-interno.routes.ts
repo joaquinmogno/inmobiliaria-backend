@@ -1,3 +1,4 @@
+import { cancelPendingSubmission, submissionStatus } from '../services/submission-recovery.service';
 import { submissionOperation } from '../services/financial-operation.service';
 import { isCreditCardMethod, resolvePaymentCard } from '../services/credit-card.service';
 import { Router, type Request, type Response, type NextFunction } from 'express';
@@ -157,13 +158,11 @@ function createMovementControlRouter(ambito: AmbitoMovimientoInterno) {
 
     // A reload loses local File objects. A positive match needs no re-upload.
     router.get('/operacion', requirePermission(config.permissions.create), async (req, res) => {
-        const clave = req.get('Idempotency-Key');
-        if (!clave) throw new AppError('Falta el identificador de operación.', { statusCode: 400 });
-        const match = await prisma.operacionFinanciera.findFirst({
-            where: { clave, inmobiliariaId: auth(req).inmobiliariaId, usuarioId: auth(req).id, alcance: 'POST:' + req.baseUrl + '/' },
-            select: { clave: true }
-        });
-        res.set('Cache-Control', 'no-store').json({ registrada: !!match });
+        res.set('Cache-Control', 'no-store').json(await submissionStatus(req as AuthRequest));
+    });
+
+    router.post('/operacion/cancelar', requirePermission(config.permissions.create), async (req, res) => {
+        res.json(await cancelPendingSubmission(req as AuthRequest));
     });
 
     router.post('/', requirePermission(config.permissions.create), cleanupFailedUpload, receiveFiles, validateUploadedFilesContent, validateBody(movimientoInternoSchema, 'INVALID_INTERNAL_MOVEMENT'), async (req, res) => {

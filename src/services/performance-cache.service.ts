@@ -3,11 +3,13 @@ type CacheEntry<T> = { value: T; expiresAt: number };
 const cache = new Map<string, CacheEntry<unknown>>();
 const inFlight = new Map<string, Promise<unknown>>();
 
-export async function cached<T>(key: string, ttlMs: number, loader: () => Promise<T>): Promise<T> {
+export type CacheOutcome = 'hit' | 'shared' | 'miss';
+export async function cached<T>(key: string, ttlMs: number, loader: () => Promise<T>, observe?: (state: CacheOutcome) => void): Promise<T> {
     const hit = cache.get(key) as CacheEntry<T> | undefined;
-    if (hit && hit.expiresAt > Date.now()) return hit.value;
+    if (hit && hit.expiresAt > Date.now()) { observe?.('hit'); return hit.value; }
     const pending = inFlight.get(key) as Promise<T> | undefined;
-    if (pending) return pending;
+    if (pending) { observe?.('shared'); return pending; }
+    observe?.('miss');
 
     const promise = loader().then(value => {
         if (inFlight.get(key) === promise) {

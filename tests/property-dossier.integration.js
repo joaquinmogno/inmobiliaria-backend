@@ -20,7 +20,7 @@ async function adminSession() {
     : [response.headers.get('set-cookie') || ''];
   const sessionCookie = setCookies.join(',').match(/pc_session=([^;,\s]+)/)?.[1];
   assert.ok(sessionCookie);
-  return { csrfToken: body.csrfToken, cookie: `pc_session=${sessionCookie}; pc_csrf=${body.csrfToken}` };
+  return { actor: body.user.nombreCompleto, csrfToken: body.csrfToken, cookie: `pc_session=${sessionCookie}; pc_csrf=${body.csrfToken}` };
 }
 
 async function jsonRequest(method, path, body, session) {
@@ -85,7 +85,7 @@ test('property dossier exposes relationships, notes, services, keys and protecte
     contenido: 'El 02/09 se entregó el segundo juego de llaves.'
   }, session);
   assert.equal(note.response.status, 201);
-  assert.equal(note.payload.creadoPor.nombreCompleto, 'Administrador Integration');
+  assert.equal(note.payload.creadoPor.nombreCompleto, session.actor);
 
   const form = new FormData();
   form.append('tipo', 'FOTO');

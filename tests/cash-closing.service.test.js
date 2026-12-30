@@ -226,3 +226,15 @@ test('a concurrent reopen or close is rejected instead of overwriting a newer ve
   );
   assert.equal(fixture.events.length, 0);
 });
+
+test('no permite aplicar una decisión tomada sobre una versión anterior del cierre', async () => {
+  const fixture = closureDb();
+  const first = await closeCashPeriod(fixture.db, { ...closingInput(), version: 0 });
+  const reopen = { cierreId: first.cierre.id, inmobiliariaId: 1, usuarioId: 9, motivo: 'Nuevo recuento', version: 1 };
+  await reopenCashPeriod(fixture.db, reopen);
+  const stale = error => error.code === 'CASH_CLOSING_CHANGED' && error.statusCode === 409;
+  await assert.rejects(() => closeCashPeriod(fixture.db, { ...closingInput(), version: 0 }), stale);
+  await closeCashPeriod(fixture.db, { ...closingInput(), version: 2 });
+  await assert.rejects(() => reopenCashPeriod(fixture.db, reopen), stale);
+  assert.equal(fixture.events.length, 3);
+});
